@@ -32,8 +32,9 @@ What it shows:
   last reply.
 - **Projects**: pick one for its sessions, git and worktrees, PRs and CI, and where you left off.
 - **PRs**: open pull requests and each repo's latest CI run (checked every 10 minutes through `gh`).
-- **Queue**: the orchestration queue of the build gate (below): CPU, memory and slot gauges, what runs now, what
-  waits and when it should start.
+- **Queue**: the orchestration queue of the build gate (below): CPU, memory, GPU, video memory (VRAM) and slot
+  gauges, what runs now, what waits and when it should start. GPU load and VRAM come from the same Windows
+  counters Task Manager uses.
 
 The agents it sees: Claude Code sessions and their sub-agents, Claude runs without a window (headless, SDK),
 background jobs, and other agent tools (Codex, Gemini CLI, Cursor Agent, OpenCode, Aider, Copilot CLI, Goose, Amp,

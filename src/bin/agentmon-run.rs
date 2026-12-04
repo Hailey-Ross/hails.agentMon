@@ -24,6 +24,8 @@
 
 #[path = "../gate.rs"]
 mod gate;
+#[path = "../gpu.rs"]
+mod gpu;
 #[path = "../live.rs"]
 mod live;
 

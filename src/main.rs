@@ -11,6 +11,7 @@
 
 mod focus;
 mod gate;
+mod gpu;
 mod live;
 mod scan;
 mod update;

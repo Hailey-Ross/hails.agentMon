@@ -1069,6 +1069,8 @@
     const gauges = `<div class="gauges">
         ${gauge('CPU', g.cpu / 100, Math.round(g.cpu) + '%', cpuTone)}
         ${gauge('Memory', 1 - g.freeGb / Math.max(1, g.totalGb), g.freeGb.toFixed(1) + ' GB free', memTone)}
+        ${g.gpu != null ? gauge('GPU', g.gpu / 100, Math.round(g.gpu) + '%', g.gpu >= 90 ? 'warn' : '') : ''}
+        ${g.vramTotalGb ? gauge('VRAM', g.vramGb / g.vramTotalGb, g.vramGb.toFixed(1) + ' of ' + g.vramTotalGb + ' GB', g.vramGb / g.vramTotalGb >= 0.9 ? 'warn' : '') : ''}
         ${gauge('Slots', used / Math.max(1, g.slots), used + ' of ' + g.slots + ' in use', used >= g.slots ? 'warn' : '')}</div>`;
     const now = g.jobs.length ? `<div class="rows">${g.jobs.map(jobRow).join('')}</div>` : '<div class="empty">No heavy work running.</div>';
     const next = g.waiting.length ? `<div class="rows">${g.waiting.map(waitRow).join('')}</div>` : '<div class="empty">Nothing waiting.</div>';

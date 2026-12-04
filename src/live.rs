@@ -274,6 +274,8 @@ pub struct Watcher {
     sub_read: Option<Instant>,
     jobs: Value,
     jobs_read: Option<Instant>,
+    /// GPU load and video memory for the queue gauges (None when the counters are not there).
+    gpu: Option<crate::gpu::Gpu>,
 }
 
 /// A session's live sub-agents: `<session folder>/subagents/agent-*.meta.json` not finished, with a transcript
@@ -357,6 +359,7 @@ impl Watcher {
             sub_read: None,
             jobs: Value::Array(Vec::new()),
             jobs_read: None,
+            gpu: crate::gpu::Gpu::new(),
         }
     }
 
@@ -516,6 +519,15 @@ impl Watcher {
 
         // The build gate, with each queued or running job tied to the Claude session it runs under.
         let mut gate = self.keeper.tick(&procs);
+        if let Some(g) = self.gpu.as_mut() {
+            g.sample();
+            // Rounded like the CPU gauge, so the page only redraws when it moved a visible step.
+            gate["gpu"] = json!((g.load / 5.0).round() * 5.0);
+            // GiB, as Task Manager and the card's own size count it (a 16 GB card is 17.2e9 bytes).
+            const GIB: f64 = 1_073_741_824.0;
+            gate["vramGb"] = json!((g.used as f64 / GIB * 2.0).round() / 2.0);
+            gate["vramTotalGb"] = json!((g.total() as f64 / GIB).round());
+        }
         let session_pids: HashMap<u32, Value> =
             out.iter().filter_map(|s| Some((s["pid"].as_u64()? as u32, s["id"].clone()))).collect();
         let parent: HashMap<u32, u32> = procs.iter().map(|p| (p.pid, p.ppid)).collect();
