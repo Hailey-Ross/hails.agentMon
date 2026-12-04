@@ -71,6 +71,8 @@ enum UserEvent {
     UpdateNote(String),
     /// Swap the staged update in and restart.
     UpdateNow,
+    /// A short note for the page (the result of a queue action).
+    Note(String),
 }
 
 /// "size:440x760" -> logical width and height, within sane bounds.
@@ -115,8 +117,9 @@ fn start_scanner(wake: mpsc::Receiver<()>, proxy: EventLoopProxy<UserEvent>) {
     });
 }
 
-/// Polls the live tier every second; sends a snapshot only when something changed.
-fn start_live(proxy: EventLoopProxy<UserEvent>) {
+/// Polls the live tier every second; sends a snapshot only when something changed. A queue action from the
+/// page is done at once and followed by a fresh poll, so the page shows the result right away.
+fn start_live(proxy: EventLoopProxy<UserEvent>, actions: mpsc::Receiver<String>) {
     thread::spawn(move || {
         let mut w = live::Watcher::new();
         loop {
@@ -125,7 +128,15 @@ fn start_live(proxy: EventLoopProxy<UserEvent>) {
                     return;
                 }
             }
-            thread::sleep(LIVE_EVERY);
+            match actions.recv_timeout(LIVE_EVERY) {
+                Ok(a) => {
+                    if proxy.send_event(UserEvent::Note(w.act(&a))).is_err() {
+                        return;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => thread::sleep(LIVE_EVERY),
+            }
         }
     });
 }
@@ -220,8 +231,9 @@ fn main() {
 
     let (wake_tx, wake_rx) = mpsc::channel::<()>();
     let (update_tx, update_rx) = mpsc::channel::<()>();
+    let (action_tx, action_rx) = mpsc::channel::<String>();
     start_scanner(wake_rx, proxy.clone());
-    start_live(proxy.clone());
+    start_live(proxy.clone(), action_rx);
     start_updater(proxy.clone(), update_rx);
 
     let state_path = dir.join("window.json");
@@ -293,6 +305,10 @@ fn main() {
                 "ready" => Some(UserEvent::Ready),
                 "refresh" => {
                     let _ = wake_tx.send(());
+                    None
+                }
+                m if m.starts_with("cancel:") || m.starts_with("stop:") => {
+                    let _ = action_tx.send(m.to_string());
                     None
                 }
                 m => {
@@ -407,6 +423,7 @@ fn main() {
                     js(format!("window.agentMonLive && window.agentMonLive({s})"));
                 }
             }
+            Event::UserEvent(UserEvent::Note(t)) => js(format!("window.agentMonNote && window.agentMonNote({})", js_str(&t))),
             Event::UserEvent(UserEvent::Focused(ok)) => js(format!("window.agentMonFocused && window.agentMonFocused({ok})")),
             Event::UserEvent(UserEvent::Attention) => {
                 if !window.is_focused() {

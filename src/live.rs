@@ -251,6 +251,7 @@ fn subtree_cpu(root: u32, kids: &HashMap<u32, Vec<&Proc>>) -> u64 {
 pub struct Watcher {
     claude_projects: PathBuf,
     transcripts: HashMap<String, PathBuf>,
+    transcript_miss: HashMap<String, Instant>,
     /// task pid -> (CPU ms of its subtree, when that last went up by a real amount)
     cpu: HashMap<u32, (u64, u64)>,
     claude_sessions: PathBuf,
@@ -337,6 +338,7 @@ impl Watcher {
         Watcher {
             claude_projects: home.join(".claude").join("projects"),
             transcripts: HashMap::new(),
+            transcript_miss: HashMap::new(),
             cpu: HashMap::new(),
             claude_sessions: home.join(".claude").join("sessions"),
             kitten_exe: kitten_dir.join("kitten-assistant.exe"),
@@ -356,6 +358,20 @@ impl Watcher {
             jobs: Value::Array(Vec::new()),
             jobs_read: None,
         }
+    }
+
+    /// A queue action from the page: "cancel:<ticket id>" or "stop:<pid>" (a build outside the gate).
+    /// Returns what happened, for the page to show.
+    pub fn act(&mut self, msg: &str) -> String {
+        let procs = processes();
+        let r = if let Some(id) = msg.strip_prefix("cancel:") {
+            crate::gate::cancel(id, &procs)
+        } else if let Some(pid) = msg.strip_prefix("stop:").and_then(|p| p.parse().ok()) {
+            self.keeper.stop_outsider(pid, &procs)
+        } else {
+            Err("unknown action".into())
+        };
+        r.unwrap_or_else(|e| format!("Could not do that: {e}"))
     }
 
     /// One poll. Returns the snapshot JSON when it differs from the last one sent.
@@ -415,7 +431,10 @@ impl Watcher {
             session_pids.push(pid);
             // When the session last wrote to its transcript (a message, a tool call, a result).
             let id = s["sessionId"].as_str().unwrap_or("").to_string();
-            if !id.is_empty() && !self.transcripts.contains_key(&id) {
+            // Not found yet (a brand-new session): look again every 10 s, not every second.
+            let retry = self.transcript_miss.get(&id).is_none_or(|t| t.elapsed() > Duration::from_secs(10));
+            if !id.is_empty() && !self.transcripts.contains_key(&id) && retry {
+                self.transcript_miss.insert(id.clone(), Instant::now());
                 if let Ok(rd) = std::fs::read_dir(&self.claude_projects) {
                     for d in rd.flatten() {
                         let f = d.path().join(format!("{id}.jsonl"));
@@ -448,6 +467,7 @@ impl Watcher {
         }
         let live_ids: Vec<String> = out.iter().filter_map(|s| s["id"].as_str().map(str::to_string)).collect();
         self.subagents.retain(|id, _| live_ids.contains(id));
+        self.transcript_miss.retain(|id, _| live_ids.contains(id) && !self.transcripts.contains_key(id));
 
         // Every other agent on the machine: Claude runs without a session window (headless, SDK), and other
         // AI agent tools (by program name, or a node / python / bun process running one). Not their helpers.

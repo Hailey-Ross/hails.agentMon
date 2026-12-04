@@ -4,8 +4,11 @@ A small Windows desktop widget that shows what every AI agent on your PC is doin
 Code session is a honeycomb cell it builds while it works, with a bee buzzing in it, and every sub-agent is a worker
 bee helping out. It also keeps heavy builds from piling up on the machine (the build gate).
 
-All native Rust and lean: the data is read natively, pushed into a small WebView2 page, and the animations move
-GPU layers instead of redrawing.
+<img src="docs/widget.png" alt="agentMon: the hive, working sessions and the orchestration queue" width="400">
+
+All native Rust and lean: the data is read natively and pushed into a small WebView2 page; the hive is one canvas
+drawn only as often as the motion needs (fewer frames when the widget is not focused or the hive is calm, none when
+it is minimized or scrolled out of view). With sessions working it uses a few percent of one CPU core.
 
 ## Use it
 
@@ -14,6 +17,7 @@ GPU layers instead of redrawing.
 - **Right-click anywhere** for the menu: Always on top, window size (Compact, Tall, Wide, Full dashboard), resize by
   dragging, theme, Refresh now, Check for updates, Minimize, Close.
 - Click a session (its row or its cell) to bring its window to the front.
+- Scroll with the mouse wheel; the rail at the bottom (or left, when wide) switches pages.
 - It updates itself from this repo's stable releases (checked after start and every 6 hours).
 
 What it shows:
@@ -21,13 +25,15 @@ What it shows:
 - **Hive**: sessions that need your answer, sessions working (including builds or tests running in the background),
   sessions ready for your reply, the build queue, other agents and background jobs, things to look at (failing CI,
   something that looks stuck, a job waiting on you, branches behind), and your projects.
-- **Time**: how long each turn and task has run against how long it usually takes ("about 3 min left", "running
-  long", "much longer than usual"), and signs of being stuck (a build using no CPU for minutes, a session writing
-  nothing for 10 minutes).
+- **Time**: how long each turn and task has run, and while it is under its usual time, about how long is left
+  ("about 3 min left"). Long work is never flagged for being long; only missing signs of life count as stuck (a
+  build using no CPU for minutes, a busy session writing nothing for 10 minutes with nothing running).
 - **Sessions**: every open Claude Code window, its sub-agents, what it is running, your last message and Claude's
   last reply.
 - **Projects**: pick one for its sessions, git and worktrees, PRs and CI, and where you left off.
 - **PRs**: open pull requests and each repo's latest CI run (checked every 10 minutes through `gh`).
+- **Queue**: the orchestration queue of the build gate (below): CPU, memory and slot gauges, what runs now, what
+  waits and when it should start.
 
 The agents it sees: Claude Code sessions and their sub-agents, Claude runs without a window (headless, SDK),
 background jobs, and other agent tools (Codex, Gemini CLI, Cursor Agent, OpenCode, Aider, Copilot CLI, Goose, Amp,
@@ -56,10 +62,10 @@ exit code. `--wait-max <minutes>` gives up after a while.
 Taking turns for a whole series of steps, so nothing slips in between them:
 
 ```powershell
-agentmon-run hold --for 45m                    # wait for a slot, then keep it for this session
-agentmon-run -- cargo test -p skate-core       # starts at once, inside the held slot
-agentmon-run -- cargo test -p skate-game       # so does this; no one took the slot in between
-agentmon-run release                           # give it back (or it ends after 45 min / when the session closes)
+agentmon-run hold --session tests --for 45m              # wait for a slot, then keep it
+agentmon-run --session tests -- cargo test -p skate-core # starts at once, inside the held slot
+agentmon-run --session tests -- cargo test -p skate-game # so does this; no one took the slot in between
+agentmon-run release --session tests                     # give it back (or it ends after 45 min / when the session closes)
 
 agentmon-run batch -- "cargo test -p a" "cargo test -p b"   # one slot, commands back to back (--keep-going)
 agentmon-run --exclusive -- my-perf-test.exe               # waits for a clear machine, keeps it clear
@@ -67,14 +73,24 @@ agentmon-run --lock auto -- cargo test                     # never alongside ano
 agentmon-run status                                        # the queue
 ```
 
-A hold is tied to the Claude Code session that took it (or the terminal, outside Claude Code): everything that
-session runs counts as part of the reservation and is never paused. `--lock NAME` works with any name two jobs share
-(a target folder, a device, a test database).
+A hold belongs to the Claude Code session that took it (or the terminal, outside Claude Code) and to its
+`--session` name: only commands from that session with the same name run inside it, so two agents of one session
+(sub-agents share its process) still take turns. A hold without a name covers everything the session runs.
+`--lock NAME` works with any name two jobs share (a target folder, a device, a test database).
 
 Builds started any other way still count. While the widget runs, a build tool started outside the gate while the
 machine is full (cargo, rustc, MSBuild, CMake, Ninja, cl, link) is paused until a slot frees up, and resumed after 20
-minutes at most, when the widget closes, or on its next start. Games are never paused. The Build queue card shows the
-gauges, what holds a slot and what waits.
+minutes at most, when the widget closes, or on its next start. Games are never paused.
+
+![The orchestration queue with Stop and Cancel buttons](docs/queue.png)
+
+You can take anything out of the queue yourself, so agents don't have to: on the Queue page (or the Orchestration
+queue card on the Hive page) each entry has a button. **Cancel** takes a waiting entry out of line, **Stop** ends a
+running command or batch (or a build started outside the gate) with everything under it, and **Release** frees a
+held slot. Click it twice (the first click asks "Sure?"). The agent's `agentmon-run` then prints that you canceled it
+and exits with code **4**, so the agent knows not to just start it again.
+
+Exit codes: the command's own; 2 bad arguments; 3 gave up (`--wait-max`); 4 canceled from the widget.
 
 Settings (optional) go in `%LOCALAPPDATA%\agentMon\gate.json`, for example
 `{ "maxSlots": 1, "maxCpu": 70, "minFreeGb": 6, "pauseOutsiders": true, "games": ["mygame*"] }`. `"maxSlots": "auto"`

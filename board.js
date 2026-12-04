@@ -1,7 +1,6 @@
-// agentMon: renders the hive. Two inputs: board-data.js (the data script, every minute: projects, git,
-// PRs, titles) and, in the desktop app, live snapshots pushed every second (open sessions, the work under
-// them, the kitten). Views: #home, #sessions, #projects[/name], #prs. The page is patched in place, so
-// running animations keep going; view switches cross-fade.
+// agentMon: renders the hive. Two inputs pushed by the app: the slow scan (every minute: projects, git, PRs,
+// titles) and live snapshots (open sessions, the work under them, the kitten, the build gate). Views: #home,
+// #sessions, #projects[/name], #prs, #queue. The page is patched in place; view switches cross-fade.
 (function () {
   'use strict';
   const $ = (id) => document.getElementById(id);
@@ -75,12 +74,6 @@
       <circle cx="${f2(rx + t.head * 0.9)}" cy="-1" r="0.9" fill="#fff"/>
       <path d="M${f2(rx + t.head * 0.4)} ${f2(-t.head * 0.8)}q2 -4 ${f2(4 + t.antenna * 0.4)} ${f2(-4.5 + t.antenna * 0.3)}" fill="none" stroke="#2b1a00" stroke-width="1" stroke-linecap="round"/>
       <path d="M${f2(-rx)} 1l-3 0.6" stroke="#2b1a00" stroke-width="1.4" stroke-linecap="round"/></g>`;
-  }
-  // A bee that buzzes about in its own way: its own path, pace and phase. The bee is its own small layer:
-  // the path and the jitter move the layer on the GPU (no redraw); only the tiny wings redraw as they flap.
-  function beeLayer(t, extra) {
-    return `<div class="beebox${extra ? ' ' + extra : ''}"><div class="bee buzz-${t.buzzKind}" style="animation-duration:${f2(t.buzz)}s;animation-delay:${f2(t.buzzDelay)}s">`
-      + `<div class="bee-jit" style="animation-duration:${f2(t.jitter)}s"><svg class="bee-svg" viewBox="-15 -14 32 26" aria-hidden="true">${beeInner(t)}</svg></div></div></div>`;
   }
   const miniBee = (id) => `<svg class="mini-bee" viewBox="-14 -13 30 24" aria-hidden="true">${beeInner(traits(id))}</svg>`;
 
@@ -716,9 +709,8 @@
       c.fillStyle = cell.key === 'asks' ? col.bad : col.ready;
       c.fillText(cell.key === 'asks' ? '?' : '✓', 0, cell.key === 'asks' ? 2 : -2);
     }
-    c.font = '700 10.5px Figtree, Segoe UI, sans-serif'; c.textAlign = 'center';
-    c.lineWidth = 3; c.strokeStyle = 'rgba(255,236,176,0.85)'; c.strokeText(cell.name, 0, R * 0.52);
-    c.fillStyle = '#2b1a00'; c.fillText(cell.name, 0, R * 0.52);
+    const lab = label(cell.name);
+    c.drawImage(lab.cv, -lab.w / 2, R * 0.52 - lab.base, lab.w, lab.h);
     // The session's bee (after its flight has landed) and a small worker bee per sub-agent.
     if (cell.key === 'busy' && cell.landing <= now) {
       const [bx, by, d] = beeAt(t, cell.stuck ? tt * 0.25 : time, ph);
@@ -730,6 +722,27 @@
       else drawBee(c, st2, w.x, w.y, time, 0.62, w.dir, false, w.pollen);
     });
     c.restore();
+  }
+  // A cell's name, drawn once into a small image at the canvas's pixel scale (text shaping every frame is costly).
+  const labels = new Map();
+  function label(name) {
+    const k = map.dpr * map.s, key = name + '|' + k.toFixed(3);
+    let l = labels.get(key);
+    if (l) return l;
+    if (labels.size > 64) labels.clear();
+    const font = '700 10.5px Figtree, Segoe UI, sans-serif';
+    const m = document.createElement('canvas').getContext('2d');
+    m.font = font;
+    const w = Math.ceil(m.measureText(name).width) + 8, h = 18, base = 13;
+    const cv = document.createElement('canvas');
+    cv.width = Math.max(1, Math.ceil(w * k)); cv.height = Math.ceil(h * k);
+    const c = cv.getContext('2d');
+    c.scale(k, k); c.font = font; c.textAlign = 'center';
+    c.lineWidth = 3; c.lineJoin = 'round'; c.strokeStyle = 'rgba(255,236,176,0.85)'; c.strokeText(name, w / 2, base);
+    c.fillStyle = '#2b1a00'; c.fillText(name, w / 2, base);
+    l = { cv, w, h, base };
+    labels.set(key, l);
+    return l;
   }
   function drawFlights(c, now, time) {
     H.flights = H.flights.filter((f) => now < f.t0 + f.dur);
@@ -746,12 +759,19 @@
       drawBee(c, f.t, x, y + 2 * Math.sin(time * 7 + f.t0), time, 1, dir, false);
     }
   }
-  let frameTimer = 0, rafId = 0;
+  if (document.fonts) document.fonts.addEventListener('loadingdone', () => labels.clear());
+  let frameTimer = 0, rafId = 0, outOfView = false;
   function wakeHive() { if (!frameTimer && !rafId) rafId = requestAnimationFrame(frame); }
+  function later(ms) { frameTimer = setTimeout(() => { frameTimer = 0; rafId = requestAnimationFrame(frame); }, ms); }
+  addEventListener('scroll', () => { if (outOfView && frameTimer) { clearTimeout(frameTimer); frameTimer = 0; wakeHive(); } }, { passive: true });
   function frame(nowMs) {
     rafId = 0;
     const cv = $('hivecv');
     if (!cv || document.hidden || !map.w) return;
+    // Scrolled out of sight: no drawing, just a look twice a second (scrolling back wakes it at once).
+    const r = cv.getBoundingClientRect();
+    outOfView = r.bottom <= 0 || r.top >= innerHeight;
+    if (outOfView) { later(500); return; }
     const now = Date.now(), time = nowMs / 1000;
     if (!H.colors) H.colors = cssColors();
     if (!H.bg) drawBackground(cv);
@@ -765,10 +785,10 @@
     // Foraging workers fly over every cell, so they are drawn after all of them.
     for (const [st2, w] of H.away) drawBee(c, st2, w.x, w.y, time, 0.62, w.dir, false, w.pollen);
     drawFlights(c, now, time);
-    // Frame budget: about 30 a second while bees work or fly, 20 when the widget is not focused, 10 when calm.
+    // Frame budget: about 30 a second while bees work or fly and the widget has focus, 15 when it does not, 10 calm.
     const lively = H.cells.some((x) => x.key === 'busy' || x.subs.length) || H.flights.length || H.hover;
-    const fps = !lively ? 10 : document.hasFocus() ? 30 : 20;
-    frameTimer = setTimeout(() => { frameTimer = 0; rafId = requestAnimationFrame(frame); }, 1000 / fps);
+    const fps = !lively ? 10 : document.hasFocus() || H.hover ? 30 : 15;
+    later(1000 / fps);
   }
   document.addEventListener('visibilitychange', () => { if (!document.hidden) wakeHive(); });
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { H.colors = null; H.bg = null; });
@@ -928,7 +948,7 @@
     },
     queue(st) {
       const p = gateParts(st);
-      const head = `<div class="head"><h1>Orchestration queue</h1><p>Heavy work from every agent (builds, tests, long runs) takes turns here, so nothing piles up on the machine.${app ? ' Click a row to bring that agent\'s window to the front.' : ''}</p></div>`;
+      const head = `<div class="head"><h1>Orchestration queue</h1><p>Heavy work from every agent (builds, tests, long runs) takes turns here, so nothing piles up on the machine.${app ? ' Click a row to bring that agent\'s window to the front. Cancel, Stop or Release (click twice) takes an entry out for the agent; its agentmon-run ends with exit 4.' : ''}</p></div>`;
       if (!p) return head + card('none', '', 'The gate is starting', null, '', '<div class="empty">No queue data yet.</div>');
       const howto = `<div class="rows mono-help">
         <div class="sub"><b>agentmon-run -- &lt;command&gt;</b> · wait for a turn, then run it</div>
@@ -989,6 +1009,27 @@
       return at;
     });
   }
+  // Cancel / stop / release a queue entry from the widget (the agent's agentmon-run exits 4). The first click arms
+  // the button ("Sure?"), a second click within 4 s does it.
+  const armed = new Map();
+  function qAct(act, label) {
+    if (!app || /:(undefined)?$/.test(act)) return '';
+    const on = (armed.get(act) || 0) > Date.now();
+    return `<button class="qx${on ? ' armed' : ''}" data-act="${esc(act)}" title="${esc(label)} it (click twice)">${on ? 'Sure? ' + esc(label) : esc(label)}</button>`;
+  }
+  function queueAction(b) {
+    const act = b.dataset.act;
+    if ((armed.get(act) || 0) > Date.now()) {
+      armed.delete(act);
+      b.disabled = true;
+      post(act);
+    } else {
+      armed.set(act, Date.now() + 4000);
+      setTimeout(() => render(false), 4050);
+      render(false);
+    }
+  }
+  window.agentMonNote = (text) => toast(text);
   // The build gate: machine gauges, what holds a slot, what waits for one (with when it should start).
   function gateParts(st) {
     const g = st.gate;
@@ -1003,13 +1044,14 @@
     const jobRow = (j) => {
       const secs = j.started ? (Date.now() - j.started) / 1000 : null;
       const hold = j.kind === 'hold';
+      const act = j.gated ? qAct('cancel:' + j.id, hold ? 'Release' : 'Stop') : j.game ? '' : qAct('stop:' + j.pid, 'Stop');
       const what = hold ? `slot reserved for a series of commands${j.expires ? ' · ' + fmt((j.expires - Date.now()) / 1000) + ' left' : ''}` : j.gated ? j.cmd : j.exe;
       const tags = [hold ? tag('busy', 'reserved') : j.kind === 'batch' ? tag('good', 'batch') : j.gated ? tag('good', 'through the gate') : j.game ? tag('plain', 'game') : tag('warn', 'outside the gate'),
         j.exclusive ? tag('bad', 'exclusive') : '', (j.locks || []).length ? tag('plain', 'lock: ' + j.locks.map((l) => l.split(/[\\/]/).pop()).join(', ')) : '',
         j.paused ? tag('bad', 'paused by agentMon · ' + fmt((Date.now() - j.paused) / 1000)) : ''].join('');
       const pid = app && j.sid && byId.get(j.sid) ? byId.get(j.sid).pid : 0;
       return `<div class="row ${j.paused ? 'warn' : 'busy'}${pid ? ' focusable' : ''}" data-key="j-${j.pid}"${pid ? ` data-pid="${pid}" data-hint="${esc(proj(j))}"` : ''}>${proj(j) ? av(proj(j), 'sm') : '<span class="av sm neutral" aria-hidden="true">⚙</span>'}<div class="row-main">
-        <div class="row-top"><b>${esc(who(j))}</b><span class="when">${secs != null ? esc(fmt(secs)) : ''}</span></div>
+        <div class="row-top"><b>${esc(who(j))}</b><span class="when">${secs != null ? esc(fmt(secs)) : ''}</span>${act}</div>
         <div class="sub mono-line">${esc(what)}</div><div class="tags">${tags}</div></div></div>`;
     };
     const etas = queueEtas(g);
@@ -1021,7 +1063,7 @@
       const tags = [w.kind === 'hold' ? tag('busy', 'hold') : w.kind === 'batch' ? tag('good', 'batch') : '', w.exclusive ? tag('bad', 'exclusive') : '',
         (w.locks || []).length ? tag('plain', 'lock: ' + w.locks.map((l) => l.split(/[\\/]/).pop()).join(', ')) : '', tag('plain', when)].join('');
       return `<div class="row warn${pid ? ' focusable' : ''}" data-key="w-${w.pid}"${pid ? ` data-pid="${pid}" data-hint="${esc(proj(w))}"` : ''}><span class="qpos">${i + 1}</span><div class="row-main">
-        <div class="row-top"><b>${esc(who(w))}</b><span class="when">waiting ${esc(fmt((Date.now() - w.created) / 1000))}</span></div>
+        <div class="row-top"><b>${esc(who(w))}</b><span class="when">waiting ${esc(fmt((Date.now() - w.created) / 1000))}</span>${qAct('cancel:' + w.id, 'Cancel')}</div>
         <div class="sub mono-line">${esc(what)}</div><div class="tags">${tags}</div></div></div>`;
     };
     const gauges = `<div class="gauges">
@@ -1191,6 +1233,8 @@
     setTimeout(() => dot.remove(), 650);
   }
   view.addEventListener('click', (e) => {
+    const qx = e.target.closest('button.qx');
+    if (qx) { e.stopPropagation(); queueAction(qx); return; }
     const pick = e.target.closest('.pick');
     if (pick) { ripple(pick, e); location.hash = '#projects/' + encodeURIComponent(pick.dataset.name); return; }
     if (e.target.closest('a')) return;
@@ -1225,16 +1269,6 @@
   // The app pushes both tiers in (agentMonSlow once a minute, agentMonLive on every change); nothing polls.
   window.agentMonLive = (snapshot) => { live = snapshot; render(false); };
   window.agentMonSlow = (data) => { slow = data; slowStamp = data.generated; render(false); };
-  function load() {
-    const old = $('data-script');
-    if (old) old.remove();
-    const s = document.createElement('script');
-    s.id = 'data-script';
-    s.src = 'board-data.js?t=' + Date.now();
-    s.onload = () => { if (window.BOARD_DATA && window.BOARD_DATA.generated !== slowStamp) { slow = window.BOARD_DATA; slowStamp = slow.generated; render(false); } };
-    document.body.appendChild(s);
-  }
-  window.agentMonReload = load;
   function tick() {
     $('clock').textContent = new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
     if (!slow) return;
@@ -1336,13 +1370,12 @@
       else post(act);
     });
   }
-  $('fresh').addEventListener('click', () => { if (app) { post('refresh'); toast('Refreshing'); } else load(); });
+  $('fresh').addEventListener('click', () => { if (app) { post('refresh'); toast('Refreshing'); } });
 
   applyTheme();
   tick();
-  // In the app the data is pushed (ask for the latest once); in a browser, board-data.js is polled.
-  if (app) post('ready');
-  else { load(); setInterval(load, 15000); }
+  // The app pushes the data; ask for the latest once.
+  post('ready');
   setInterval(tick, 1000);
   setInterval(() => render(false), 20000);
   scheduleForager();

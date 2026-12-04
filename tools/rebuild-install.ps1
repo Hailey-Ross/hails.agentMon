@@ -8,7 +8,9 @@ agentmon-run.exe, puts the install folder on the user PATH, and starts the widge
 param(
     [int]$WaitMinutes = 30,
     [string[]]$Heavy = @('cargo', 'rustc', 'skate3rust*'),
-    [string]$TargetDir = ''
+    [string]$TargetDir = '',
+    # The gate session name; pass the caller's when it holds a slot (a hold covers only its own name).
+    [string]$Session = 'agentMon-rebuild'
 )
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -40,7 +42,7 @@ if (-not $env:AGENTMON_BUILD) {
 $log = Join-Path (Split-Path $target) 'build.log'
 $cargoArgs = @('build', '--release', '-j', '4')
 $p = if ($useGate) {
-    Start-Process $gateExe -ArgumentList (@('--session', 'agentMon-rebuild', '--wait-max', "$WaitMinutes", '--', 'cargo') + $cargoArgs) -WorkingDirectory $root -NoNewWindow -PassThru -RedirectStandardError $log
+    Start-Process $gateExe -ArgumentList (@('--session', "`"$Session`"", '--wait-max', "$WaitMinutes", '--', 'cargo') + $cargoArgs) -WorkingDirectory $root -NoNewWindow -PassThru -RedirectStandardError $log
 } else {
     Start-Process cargo -ArgumentList $cargoArgs -WorkingDirectory $root -NoNewWindow -PassThru -RedirectStandardError $log
 }

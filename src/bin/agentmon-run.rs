@@ -17,6 +17,9 @@
 //! starts at once, inside the reservation, so a series of tests cannot lose its turn between steps. Other agents of
 //! that session (sub-agents share its process) use their own names and wait their turn. A hold ends with `release`, when
 //! its time is up, or when the session closes. Waiting lines go to stderr; commands keep this console.
+//!
+//! Exit codes: the command's own; 2 usage; 3 gave up (--wait-max); 4 canceled by the user from the agentMon widget
+//! (a queued entry taken out of the line, or a running one stopped): do not start it again on your own.
 #![allow(dead_code)]
 
 #[path = "../gate.rs"]
@@ -100,8 +103,16 @@ fn snapshot() -> (Vec<live::Proc>, Vec<Ticket>) {
     (procs, tickets)
 }
 
-/// Wait in line until the gate admits `ticket` (or give up), then mark it running.
-fn wait_turn(ticket: &mut Ticket, opts: &Opts) -> bool {
+const CANCELED: u8 = 4;
+
+fn canceled() -> ExitCode {
+    eprintln!("agentmon-run: canceled by the user from the agentMon widget (exit 4); do not start it again on your own");
+    ExitCode::from(CANCELED)
+}
+
+/// Wait in line until the gate admits `ticket`, then mark it running. Err(3): gave up; Err(4): the user took it
+/// out of the line (its ticket file is gone).
+fn wait_turn(ticket: &mut Ticket, opts: &Opts) -> Result<(), u8> {
     let cfg = Config::load();
     let mut cpu = CpuMeter::default();
     cpu.sample();
@@ -109,6 +120,9 @@ fn wait_turn(ticket: &mut Ticket, opts: &Opts) -> bool {
     let (mut last_note, mut last_print) = (String::new(), Instant::now() - Duration::from_secs(60));
     loop {
         std::thread::sleep(Duration::from_millis(1000));
+        if !ticket.path.exists() {
+            return Err(CANCELED);
+        }
         let load = cpu.sample();
         let m = gate::machine();
         let (procs, tickets) = snapshot();
@@ -127,6 +141,10 @@ fn wait_turn(ticket: &mut Ticket, opts: &Opts) -> bool {
                 }
             }
             if OpenOptions::new().write(true).create_new(true).open(&lock_path).is_ok() {
+                if !ticket.path.exists() {
+                    let _ = std::fs::remove_file(&lock_path);
+                    return Err(CANCELED);
+                }
                 ticket.running = true;
                 ticket.started = now;
                 if ticket.kind == "hold" {
@@ -138,7 +156,7 @@ fn wait_turn(ticket: &mut Ticket, opts: &Opts) -> bool {
                 if began.elapsed() > Duration::from_secs(2) {
                     eprintln!("agentmon-run: slot free after {} s", began.elapsed().as_secs());
                 }
-                return true;
+                return Ok(());
             }
             continue;
         }
@@ -162,7 +180,7 @@ fn wait_turn(ticket: &mut Ticket, opts: &Opts) -> bool {
         if opts.wait_max.is_some_and(|w| began.elapsed() > w) {
             eprintln!("agentmon-run: gave up after waiting {} min", began.elapsed().as_secs() / 60);
             let _ = std::fs::remove_file(&ticket.path);
-            return false;
+            return Err(3);
         }
     }
 }
@@ -267,8 +285,10 @@ fn main() -> ExitCode {
             kind: "hold".into(), exclusive: o.exclusive, locks: o.locks.clone(), waiter: me, ..Default::default()
         };
         gate::write_ticket(&t);
-        if !wait_turn(&mut t, &o) {
-            return ExitCode::from(3);
+        match wait_turn(&mut t, &o) {
+            Err(CANCELED) => return canceled(),
+            Err(c) => return ExitCode::from(c),
+            Ok(()) => {}
         }
         eprintln!("agentmon-run: slot held for {} min; run commands with agentmon-run as usual, then `agentmon-run release`", o.hold_for / 60_000);
         return ExitCode::SUCCESS;
@@ -286,17 +306,24 @@ fn main() -> ExitCode {
             kind: mode.clone(), exclusive: o.exclusive, locks: o.locks.clone(), waiter: me, ..Default::default()
         };
         gate::write_ticket(&t);
-        if !wait_turn(&mut t, &o) {
-            return ExitCode::from(3);
+        match wait_turn(&mut t, &o) {
+            Err(CANCELED) => return canceled(),
+            Err(c) => return ExitCode::from(c),
+            Ok(()) => {}
         }
         ticket = Some(t);
     } else if o.exclusive || !o.locks.is_empty() {
         eprintln!("agentmon-run: inside this session's held slot (its own exclusive / lock settings apply)");
     }
 
+    // While it runs, a gone ticket means the user stopped it from the widget (which ended the command's processes).
+    let stopped = || ticket.as_ref().is_some_and(|t| !t.path.exists());
     let code = if mode == "batch" {
         let mut first_fail = 0u8;
         for (n, c) in cmd.iter().enumerate() {
+            if stopped() {
+                break;
+            }
             eprintln!("agentmon-run: [{}/{}] {c}", n + 1, cmd.len());
             let code = exit_of(Command::new("cmd").args(["/C", c]).status(), c);
             if code != 0 {
@@ -313,6 +340,9 @@ fn main() -> ExitCode {
     } else {
         exit_of(Command::new(&cmd[0]).args(&cmd[1..]).status(), &cmd[0])
     };
+    if stopped() {
+        return canceled();
+    }
     if let Some(t) = ticket {
         let _ = std::fs::remove_file(&t.path);
     }

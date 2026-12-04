@@ -21,7 +21,9 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-use windows_sys::Win32::System::Threading::{GetSystemTimes, OpenThread, ResumeThread, SuspendThread, THREAD_SUSPEND_RESUME};
+use windows_sys::Win32::System::Threading::{
+    GetSystemTimes, OpenProcess, OpenThread, ResumeThread, SuspendThread, TerminateProcess, PROCESS_TERMINATE, THREAD_SUSPEND_RESUME,
+};
 
 use crate::live::{started_ms, Proc};
 
@@ -198,6 +200,11 @@ pub fn read_tickets(alive: &HashMap<u32, &Proc>) -> Vec<Ticket> {
     out
 }
 
+/// A ticket's file name: how the widget names a queue entry to cancel.
+pub fn ticket_id(t: &Ticket) -> String {
+    t.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
 #[allow(dead_code)]
 pub fn write_ticket(t: &Ticket) {
     let v = json!({ "pid": t.pid, "created": t.created, "session": t.session, "cwd": t.cwd, "cmd": t.cmd,
@@ -295,6 +302,64 @@ pub fn set_suspended(pids: &[u32], suspend: bool) {
         }
         CloseHandle(snap);
     }
+}
+
+/// The processes under `root` (not `root` itself) that really are its descendants: a child must have started
+/// after its parent, or its parent pid is a reused number and it belongs to someone else.
+fn descendants(root: u32, procs: &[Proc]) -> Vec<u32> {
+    let mut kids: HashMap<u32, Vec<u32>> = HashMap::new();
+    for p in procs {
+        if p.pid != p.ppid {
+            kids.entry(p.ppid).or_default().push(p.pid);
+        }
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![(root, started_ms(root).unwrap_or(0))];
+    while let Some((pid, born)) = stack.pop() {
+        for &k in kids.get(&pid).map(Vec::as_slice).unwrap_or(&[]) {
+            let kb = started_ms(k).unwrap_or(0);
+            if kb >= born && out.len() < 600 && !out.contains(&k) {
+                out.push(k);
+                stack.push((k, kb));
+            }
+        }
+    }
+    out
+}
+
+fn terminate(pids: &[u32]) {
+    for &pid in pids {
+        // SAFETY: the handle is checked and closed.
+        unsafe {
+            let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if !h.is_null() {
+                TerminateProcess(h, 1);
+                CloseHandle(h);
+            }
+        }
+    }
+}
+
+/// The user canceled a queue entry from the widget. `id` is the ticket's file name. A waiting entry leaves the
+/// line (its agentmon-run sees the ticket gone and exits 4); a running command or batch is stopped (everything
+/// under its runner ends, the runner reports the cancel and exits 4); a running hold is released.
+pub fn cancel(id: &str, procs: &[Proc]) -> Result<String, String> {
+    if id.is_empty() || id.contains(['/', '\\']) || id.contains("..") || !id.ends_with(".json") {
+        return Err("not a queue entry".into());
+    }
+    let alive: HashMap<u32, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
+    let tickets = read_tickets(&alive);
+    let t = tickets.iter().find(|t| ticket_id(t) == id).ok_or("that entry already left the queue")?;
+    std::fs::remove_file(&t.path).map_err(|e| format!("could not remove it: {e}"))?;
+    let who = if t.session.is_empty() { "the job".to_string() } else { t.session.clone() };
+    Ok(match (t.running, t.kind.as_str()) {
+        (false, _) => format!("Canceled {who}'s queued {}", if t.kind == "hold" { "hold" } else { "command" }),
+        (true, "hold") => format!("Released {who}'s reserved slot"),
+        (true, _) => {
+            terminate(&descendants(t.pid, procs));
+            format!("Stopped {who}'s {}", if t.kind == "batch" { "batch" } else { "command" })
+        }
+    })
 }
 
 pub fn paused_file() -> PathBuf {
@@ -411,6 +476,27 @@ impl Keeper {
         let _ = std::fs::remove_file(paused_file());
     }
 
+    /// The user stopped a build started outside the gate: a build tool's whole tree, never a game.
+    pub fn stop_outsider(&mut self, pid: u32, procs: &[Proc]) -> Result<String, String> {
+        let alive: HashMap<u32, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
+        let runners: HashSet<u32> = read_tickets(&alive).iter().map(|t| t.pid).collect();
+        let o = outsiders(procs, &self.cfg, &runners).into_iter().find(|o| o.pid == pid && !o.game).ok_or("that build is no longer running")?;
+        let mut pids = descendants(pid, procs);
+        pids.push(pid);
+        // A paused build is resumed first so it can end.
+        if let Some((old, _)) = self.paused.remove(&pid) {
+            set_suspended(&old, false);
+            if self.paused.is_empty() {
+                let _ = std::fs::remove_file(paused_file());
+            } else {
+                write_paused(&paused_file(), &self.paused);
+            }
+        }
+        set_suspended(&pids, false);
+        terminate(&pids);
+        Ok(format!("Stopped {}", o.exe.trim_end_matches(".exe")))
+    }
+
     pub fn tick(&mut self, procs: &[Proc]) -> Value {
         let now = now_ms();
         if now - self.cfg_read > 30_000 {
@@ -487,7 +573,7 @@ impl Keeper {
         let jobs: Vec<Value> = tickets
             .iter()
             .filter(|t| t.running)
-            .map(|t| json!({ "pid": t.pid, "gated": true, "session": t.session, "cmd": t.cmd, "started": t.started,
+            .map(|t| json!({ "id": ticket_id(t), "pid": t.pid, "gated": true, "session": t.session, "cmd": t.cmd, "started": t.started,
                 "kind": t.kind, "exclusive": t.exclusive, "locks": t.locks, "expires": t.expires }))
             .chain(outs.iter().map(|o| {
                 json!({ "pid": o.pid, "gated": false, "exe": o.exe.trim_end_matches(".exe"), "started": o.started, "game": o.game,
@@ -497,7 +583,7 @@ impl Keeper {
         let waiting: Vec<Value> = tickets
             .iter()
             .filter(|t| !t.running)
-            .map(|t| json!({ "pid": t.pid, "session": t.session, "cmd": t.cmd, "created": t.created, "kind": t.kind, "exclusive": t.exclusive, "locks": t.locks }))
+            .map(|t| json!({ "id": ticket_id(t), "pid": t.pid, "session": t.session, "cmd": t.cmd, "created": t.created, "kind": t.kind, "exclusive": t.exclusive, "locks": t.locks }))
             .collect();
         json!({
             // Rounded so the page only redraws when something worth seeing moved.
@@ -568,6 +654,44 @@ mod tests {
         assert!(hold_covers(&hold(""), 7, "anything"));
         let run = Ticket { kind: "run".into(), pid: 7, ..Default::default() };
         assert!(!hold_covers(&run, 7, ""));
+    }
+
+    #[test]
+    fn cancel_takes_only_a_ticket_name() {
+        for bad in ["", "..\\gate.json", "x/y.json", "a\\b.json", "123-4.tmp", "..json"] {
+            // Rejected before the queue is read (reading it with no live processes would drop every real ticket).
+            assert_eq!(cancel(bad, &[]).unwrap_err(), "not a queue entry", "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_runners_tree_is_found_without_the_runner() {
+        let p = |pid, ppid, exe: &str| Proc { pid, ppid, exe: exe.into() };
+        let procs = vec![p(30, 1, "agentmon-run.exe"), p(31, 30, "cmd.exe"), p(32, 31, "cargo.exe"), p(40, 1, "other.exe")];
+        let mut d = descendants(30, &procs);
+        d.sort();
+        assert_eq!(d, vec![31, 32]);
+    }
+
+    #[test]
+    fn stopping_ends_the_whole_tree() {
+        use std::os::windows::process::CommandExt;
+        let mut child = std::process::Command::new("cmd").args(["/C", "ping -n 30 127.0.0.1 >nul"]).creation_flags(0x0800_0000).spawn().unwrap();
+        let root = child.id();
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        let procs = crate::live::processes();
+        let kids = descendants(root, &procs);
+        assert!(kids.iter().any(|k| procs.iter().any(|p| p.pid == *k && p.exe == "ping.exe")), "{kids:?}");
+        terminate(&kids);
+        terminate(&[root]);
+        let began = std::time::Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            assert!(began.elapsed().as_secs() < 5, "cmd still running");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let after = crate::live::processes();
+        assert!(!kids.iter().any(|k| after.iter().any(|p| p.pid == *k && p.exe == "ping.exe")), "ping survived");
     }
 
     #[test]
