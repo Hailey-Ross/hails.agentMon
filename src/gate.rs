@@ -203,6 +203,7 @@ fn cancel_mark(ticket: &Path) -> PathBuf {
 }
 
 /// Whether the user took this ticket out from the widget (the mark is used up).
+#[allow(dead_code)]
 pub fn take_cancel(ticket: &Path) -> bool {
     std::fs::remove_file(cancel_mark(ticket)).is_ok()
 }

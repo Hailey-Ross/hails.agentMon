@@ -40,20 +40,26 @@ if (-not $env:AGENTMON_BUILD) {
     $env:AGENTMON_BUILD = if ("$n" -match '^\d+$') { "$n" } else { '1' }
 }
 $log = Join-Path (Split-Path $target) 'build.log'
-$cargoArgs = @('build', '--release', '-j', '4')
-$p = if ($useGate) {
-    Start-Process $gateExe -ArgumentList (@('--session', "`"$Session`"", '--wait-max', "$WaitMinutes", '--', 'cargo') + $cargoArgs) -WorkingDirectory $root -NoNewWindow -PassThru -RedirectStandardError $log
-} else {
-    Start-Process cargo -ArgumentList $cargoArgs -WorkingDirectory $root -NoNewWindow -PassThru -RedirectStandardError $log
+function Invoke-Build([string[]]$cargoArgs) {
+    $p = if ($useGate) {
+        Start-Process $gateExe -ArgumentList (@('--session', "`"$Session`"", '--wait-max', "$WaitMinutes", '--', 'cargo') + $cargoArgs) -WorkingDirectory $root -NoNewWindow -PassThru -RedirectStandardError $log
+    } else {
+        Start-Process cargo -ArgumentList $cargoArgs -WorkingDirectory $root -NoNewWindow -PassThru -RedirectStandardError $log
+    }
+    Start-Sleep -Milliseconds 300
+    # Idle priority; the build's processes inherit it.
+    try { $p.PriorityClass = 'Idle' } catch {}
+    $p.WaitForExit()
+    $ok = Select-String -Path $log -Pattern 'Finished `release`' -Quiet
+    Get-Content $log -Tail 3
+    if (-not $ok) { 'build failed (or gave up waiting for a slot)'; exit 1 }
+    Remove-Item $log -ErrorAction SilentlyContinue
 }
-Start-Sleep -Milliseconds 300
-# Idle priority; the build's processes inherit it.
-try { $p.PriorityClass = 'Idle' } catch {}
-$p.WaitForExit()
-$ok = Select-String -Path $log -Pattern 'Finished `release`' -Quiet
-Get-Content $log -Tail 3
-if (-not $ok) { 'build failed (or gave up waiting for a slot)'; exit 1 }
-Remove-Item $log -ErrorAction SilentlyContinue
+# The gate tool first; the widget embeds it (build.rs), so its self-updates bring the gate tool along.
+Invoke-Build @('build', '--release', '-j', '4', '--bin', 'agentmon-run')
+$env:AGENTMON_EMBED_RUN = '1'
+Invoke-Build @('build', '--release', '-j', '4', '--bin', 'agentmon')
+Remove-Item Env:\AGENTMON_EMBED_RUN
 
 $running = Get-Process agentMon -ErrorAction SilentlyContinue
 foreach ($r in $running) { [void]$r.CloseMainWindow() }

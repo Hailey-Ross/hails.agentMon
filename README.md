@@ -18,7 +18,8 @@ it is minimized or scrolled out of view). With sessions working it uses a few pe
   dragging, theme, Refresh now, Check for updates, Minimize, Close.
 - Click a session (its row or its cell) to bring its window to the front.
 - Scroll with the mouse wheel; the rail at the bottom (or left, when wide) switches pages.
-- It updates itself from this repo's stable releases (checked after start and every 6 hours).
+- It updates itself from this repo's stable releases (checked after start and every 6 hours). The build gate's
+  `agentmon-run.exe` is built into the widget and put next to it on start, so every update brings both.
 
 What it shows:
 
@@ -116,7 +117,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\rebuild-install.ps1
 The script builds at low priority (through the build gate once it is installed), copies `agentMon.exe` and
 `agentmon-run.exe` to `%LOCALAPPDATA%\agentMon`, puts that folder on your PATH, adds a Start menu shortcut, and
 restarts the widget if it was open. Run it again after pulling changes. Build output goes to `.\target` (or
-`-TargetDir <folder>`).
+`-TargetDir <folder>`). It builds `agentmon-run` first and then the widget with `AGENTMON_EMBED_RUN=1`, which puts
+the gate tool inside the widget (a plain `cargo build` leaves it out).
 
 ## How it is built
 

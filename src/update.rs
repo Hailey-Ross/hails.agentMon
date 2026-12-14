@@ -128,11 +128,58 @@ fn staged(exe: &Path) -> PathBuf {
     exe.with_extension("exe.new")
 }
 
-/// Leftovers of an earlier update (the old exe).
+/// Leftovers of an earlier update (the old exe, old gate tools no longer running).
 pub fn clean_up() {
     if let Ok(exe) = exe_path() {
         let _ = std::fs::remove_file(exe.with_extension("exe.old"));
+        if let Some(rd) = exe.parent().and_then(|d| std::fs::read_dir(d).ok()) {
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().to_lowercase();
+                if n.starts_with("agentmon-run.") && n.ends_with(".old") {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
     }
+}
+
+/// The agentmon-run.exe built with this widget (empty in a plain dev build; CI and tools/rebuild-install.ps1 build
+/// it first and embed it, see build.rs).
+const GATE_TOOL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/agentmon-run.exe"));
+
+/// Put the embedded agentmon-run.exe next to the widget when the one there differs or is missing, so a widget
+/// update brings the gate tool along. A running agentmon-run (an agent waiting in the queue) is renamed aside; it
+/// keeps running and is deleted on a later start. Some(note) when it installed one.
+pub fn install_gate_tool() -> Result<Option<String>, String> {
+    if GATE_TOOL.is_empty() {
+        return Ok(None);
+    }
+    let exe = exe_path()?;
+    let dir = exe.parent().ok_or("no install folder")?;
+    Ok(install_into(dir, GATE_TOOL)?.then(|| format!("installed agentmon-run.exe from agentMon {}", label())))
+}
+
+fn install_into(dir: &Path, tool: &[u8]) -> Result<bool, String> {
+    let run = dir.join("agentmon-run.exe");
+    if std::fs::read(&run).is_ok_and(|b| b == tool) {
+        return Ok(false);
+    }
+    let new = dir.join("agentmon-run.exe.new");
+    std::fs::write(&new, tool).map_err(|e| format!("could not write agentmon-run.exe: {e}"))?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let old = dir.join(format!("agentmon-run.{stamp}.old"));
+    let had = run.exists();
+    if had {
+        std::fs::rename(&run, &old).map_err(|e| format!("could not move the old agentmon-run.exe aside: {e}"))?;
+    }
+    if let Err(e) = std::fs::rename(&new, &run) {
+        if had {
+            let _ = std::fs::rename(&old, &run);
+        }
+        return Err(format!("could not put agentmon-run.exe in place: {e}"));
+    }
+    let _ = std::fs::remove_file(&old);
+    Ok(true)
 }
 
 /// Download and verify a newer stable release next to the exe; `Some("0.2.0 build 42")` once it is staged.
@@ -195,6 +242,25 @@ mod tests {
         assert!(parse_release(r#"{"assets":[]}"#).is_none());
         let info = "{\r\n    \"version\":  \"0.1.0\",\r\n    \"build\":  42,\r\n    \"sha256\":  \"ab\"\r\n}";
         assert_eq!(parse_info(info), Some(("0.1.0".to_string(), 42)));
+    }
+
+    #[test]
+    fn the_gate_tool_is_installed_and_replaced_only_when_it_differs() {
+        let dir = std::env::temp_dir().join(format!("agentmon-gate-tool-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = dir.join("agentmon-run.exe");
+        assert!(install_into(&dir, b"one").unwrap());
+        assert_eq!(std::fs::read(&run).unwrap(), b"one");
+        assert!(!install_into(&dir, b"one").unwrap());
+        // A running agentmon-run cannot be overwritten, only renamed: hold it open the way Windows does.
+        let held = std::fs::File::open(&run).unwrap();
+        assert!(install_into(&dir, b"two").unwrap());
+        drop(held);
+        assert_eq!(std::fs::read(&run).unwrap(), b"two");
+        let left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert!(!left.iter().any(|n| n.ends_with(".new")), "{left:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

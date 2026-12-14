@@ -145,6 +145,11 @@ fn start_live(proxy: EventLoopProxy<UserEvent>, actions: mpsc::Receiver<String>)
 /// Checks for a newer stable release a minute after start, then every 6 hours (numbered builds only).
 fn start_updater(proxy: EventLoopProxy<UserEvent>, now: mpsc::Receiver<()>) {
     update::clean_up();
+    match update::install_gate_tool() {
+        Ok(Some(note)) => gate::log(&note),
+        Ok(None) => {}
+        Err(e) => gate::log(&e),
+    }
     thread::spawn(move || {
         let mut wait = Duration::from_secs(60);
         loop {

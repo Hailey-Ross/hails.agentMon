@@ -38,9 +38,15 @@ jobs:
           if ($env:AGENTMON_RELEASE -eq '1' -and -not $env:RELEASE_TAG.StartsWith("v$version")) {
             throw "release tag $env:RELEASE_TAG does not match Cargo.toml version $version (expected v$version...)"
           }
-          cargo build --release --locked
+          # The gate tool first; the widget then embeds it (build.rs), so a widget update brings it along.
+          cargo build --release --locked --bin agentmon-run
+          if ($LASTEXITCODE -ne 0) { throw 'agentmon-run build failed' }
+          $env:AGENTMON_EMBED_RUN = '1'
+          cargo build --release --locked --bin agentmon
+          if ($LASTEXITCODE -ne 0) { throw 'agentmon build failed' }
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/agentmon.exe dist/agentMon.exe
+          Copy-Item target/release/agentmon-run.exe dist/agentmon-run.exe
           $hash = (Get-FileHash dist/agentMon.exe -Algorithm SHA256).Hash.ToLower()
           "$hash  agentMon.exe" | Set-Content -NoNewline -Encoding ascii dist/agentMon.exe.sha256
           [ordered]@{ version = $version; build = [int]$env:AGENTMON_BUILD; release = ($env:AGENTMON_RELEASE -eq '1'); sha256 = $hash
@@ -83,4 +89,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$RELEASE_TAG" dist/agentMon.exe dist/agentMon.exe.sha256 dist/release.json --clobber
+        run: gh release upload "$RELEASE_TAG" dist/agentMon.exe dist/agentMon.exe.sha256 dist/agentmon-run.exe dist/release.json --clobber
