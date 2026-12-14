@@ -16,13 +16,14 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, FILETIME, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
 };
-use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
-    GetSystemTimes, OpenProcess, OpenThread, ResumeThread, SuspendThread, TerminateProcess, PROCESS_TERMINATE, THREAD_SUSPEND_RESUME,
+    GetExitCodeProcess, GetSystemTimes, OpenProcess, OpenThread, ResumeThread, SuspendThread, TerminateProcess,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, THREAD_SUSPEND_RESUME,
 };
 
 use crate::live::{started_ms, Proc};
@@ -161,11 +162,65 @@ pub fn queue_dir() -> PathBuf {
     dir().join("queue")
 }
 
+/// Whether a process really ended (not just missing from a process list).
+fn ended(pid: u32) -> bool {
+    // SAFETY: the handle is checked and closed.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return GetLastError() == ERROR_INVALID_PARAMETER;
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(h, &mut code) != 0;
+        CloseHandle(h);
+        ok && code != 259 // STILL_ACTIVE
+    }
+}
+
+/// One line in %LOCALAPPDATA%\agentMon\gate.log (kept under 256 KB, one older file): who removed a ticket and why.
+pub fn log(line: &str) {
+    use std::io::Write;
+    let p = dir().join("gate.log");
+    if std::fs::metadata(&p).is_ok_and(|m| m.len() > 256 * 1024) {
+        let _ = std::fs::rename(&p, dir().join("gate.log.old"));
+    }
+    // SAFETY: GetLocalTime fills a plain struct.
+    let t = unsafe {
+        let mut t = std::mem::zeroed();
+        GetLocalTime(&mut t);
+        t
+    };
+    let exe = std::env::current_exe().ok().and_then(|e| e.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+        let _ = writeln!(f, "{}-{:02}-{:02} {:02}:{:02}:{:02} {exe}[{}] {line}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, std::process::id());
+    }
+}
+
+/// The mark the widget leaves next to a ticket it takes out, so its agentmon-run knows the user did it.
+fn cancel_mark(ticket: &Path) -> PathBuf {
+    ticket.with_extension("canceled")
+}
+
+/// Whether the user took this ticket out from the widget (the mark is used up).
+pub fn take_cancel(ticket: &Path) -> bool {
+    std::fs::remove_file(cancel_mark(ticket)).is_ok()
+}
+
 pub fn read_tickets(alive: &HashMap<u32, &Proc>) -> Vec<Ticket> {
     let mut out = Vec::new();
     let Ok(rd) = std::fs::read_dir(queue_dir()) else { return out };
+    // A process list without the caller in it is broken (a failed or partial snapshot) and proves nothing ended.
+    let trusted = alive.contains_key(&std::process::id());
+    let gone = |pid: u32| trusted && !alive.contains_key(&pid) && ended(pid);
     for e in rd.flatten() {
         let p = e.path();
+        if p.extension().is_some_and(|x| x == "canceled") {
+            // A mark nobody picked up (a released hold has no runner polling it).
+            if e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|a| a.as_secs() > 600) {
+                let _ = std::fs::remove_file(&p);
+            }
+            continue;
+        }
         if p.extension().is_none_or(|x| x != "json") {
             continue;
         }
@@ -174,10 +229,18 @@ pub fn read_tickets(alive: &HashMap<u32, &Proc>) -> Vec<Ticket> {
         let expires = v["expires"].as_u64().unwrap_or(0);
         let waiter = v["waiter"].as_u64().unwrap_or(0) as u32;
         let waiting = v["state"].as_str() != Some("running");
-        if !alive.contains_key(&pid) || (expires > 0 && now_ms() > expires) || (waiting && waiter != 0 && !alive.contains_key(&waiter)) {
-            // Its runner or owner is gone (finished, killed, closed), the hold ran out, or nobody waits for it
-            // any more: the ticket goes too.
+        let why = if gone(pid) {
+            "its process ended"
+        } else if expires > 0 && now_ms() > expires {
+            "the hold ran out"
+        } else if waiting && waiter != 0 && gone(waiter) {
+            "its waiting agentmon-run ended"
+        } else {
+            ""
+        };
+        if !why.is_empty() {
             let _ = std::fs::remove_file(&p);
+            log(&format!("removed {}: {why} ({} processes listed)", e.file_name().to_string_lossy(), alive.len()));
             continue;
         }
         out.push(Ticket {
@@ -350,7 +413,12 @@ pub fn cancel(id: &str, procs: &[Proc]) -> Result<String, String> {
     let alive: HashMap<u32, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
     let tickets = read_tickets(&alive);
     let t = tickets.iter().find(|t| ticket_id(t) == id).ok_or("that entry already left the queue")?;
-    std::fs::remove_file(&t.path).map_err(|e| format!("could not remove it: {e}"))?;
+    let _ = std::fs::write(cancel_mark(&t.path), "");
+    if let Err(e) = std::fs::remove_file(&t.path) {
+        let _ = std::fs::remove_file(cancel_mark(&t.path));
+        return Err(format!("could not remove it: {e}"));
+    }
+    log(&format!("removed {id}: canceled by the user from the widget"));
     let who = if t.session.is_empty() { "the job".to_string() } else { t.session.clone() };
     Ok(match (t.running, t.kind.as_str()) {
         (false, _) => format!("Canceled {who}'s queued {}", if t.kind == "hold" { "hold" } else { "command" }),
@@ -654,6 +722,17 @@ mod tests {
         assert!(hold_covers(&hold(""), 7, "anything"));
         let run = Ticket { kind: "run".into(), pid: 7, ..Default::default() };
         assert!(!hold_covers(&run, 7, ""));
+    }
+
+    #[test]
+    fn only_a_process_that_really_ended_counts_as_gone() {
+        assert!(!ended(std::process::id()));
+        let mut c = std::process::Command::new("cmd").args(["/C", "exit 0"]).spawn().unwrap();
+        let pid = c.id();
+        c.wait().unwrap();
+        // The handle `c` still holds keeps the pid from being reused; the process has ended.
+        assert!(ended(pid));
+        assert!(!ended(4)); // System: not openable by us, never taken for gone
     }
 
     #[test]

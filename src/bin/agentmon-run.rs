@@ -107,6 +107,20 @@ fn snapshot() -> (Vec<live::Proc>, Vec<Ticket>) {
 
 const CANCELED: u8 = 4;
 
+/// False when the user took the ticket out from the widget. A ticket gone any other way (a cleanup that took this
+/// runner for dead) is put back, so the command keeps its place.
+fn still_mine(t: &Ticket) -> bool {
+    if t.path.exists() {
+        return true;
+    }
+    if gate::take_cancel(&t.path) {
+        return false;
+    }
+    gate::write_ticket(t);
+    gate::log(&format!("{} was gone without a cancel from the widget; put back", gate::ticket_id(t)));
+    true
+}
+
 fn canceled() -> ExitCode {
     eprintln!("agentmon-run: canceled by the user from the agentMon widget (exit 4); do not start it again on your own");
     ExitCode::from(CANCELED)
@@ -122,7 +136,7 @@ fn wait_turn(ticket: &mut Ticket, opts: &Opts) -> Result<(), u8> {
     let (mut last_note, mut last_print) = (String::new(), Instant::now() - Duration::from_secs(60));
     loop {
         std::thread::sleep(Duration::from_millis(1000));
-        if !ticket.path.exists() {
+        if !still_mine(ticket) {
             return Err(CANCELED);
         }
         let load = cpu.sample();
@@ -143,7 +157,7 @@ fn wait_turn(ticket: &mut Ticket, opts: &Opts) -> Result<(), u8> {
                 }
             }
             if OpenOptions::new().write(true).create_new(true).open(&lock_path).is_ok() {
-                if !ticket.path.exists() {
+                if !still_mine(ticket) {
                     let _ = std::fs::remove_file(&lock_path);
                     return Err(CANCELED);
                 }
@@ -257,6 +271,7 @@ fn main() -> ExitCode {
             let mine: Vec<&Ticket> = tickets.iter().filter(|t| if named { gate::hold_covers(t, owner, &o.session) } else { t.kind == "hold" && t.pid == owner }).collect();
             for t in &mine {
                 let _ = std::fs::remove_file(&t.path);
+                gate::log(&format!("removed {}: released by its agent", gate::ticket_id(t)));
             }
             eprintln!("agentmon-run: {}", if mine.is_empty() { "no slot held by this session" } else { "slot released" });
             return ExitCode::SUCCESS;
@@ -319,7 +334,7 @@ fn main() -> ExitCode {
     }
 
     // While it runs, a gone ticket means the user stopped it from the widget (which ended the command's processes).
-    let stopped = || ticket.as_ref().is_some_and(|t| !t.path.exists());
+    let stopped = || ticket.as_ref().is_some_and(|t| !still_mine(t));
     let code = if mode == "batch" {
         let mut first_fail = 0u8;
         for (n, c) in cmd.iter().enumerate() {

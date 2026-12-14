@@ -92,6 +92,7 @@ held slot. Click it twice (the first click asks "Sure?"). The agent's `agentmon-
 and exits with code **4**, so the agent knows not to just start it again.
 
 Exit codes: the command's own; 2 bad arguments; 3 gave up (`--wait-max`); 4 canceled from the widget.
+`%LOCALAPPDATA%\agentMon\gate.log` records every entry that leaves the queue and why.
 
 Settings (optional) go in `%LOCALAPPDATA%\agentMon\gate.json`, for example
 `{ "maxSlots": 1, "maxCpu": 70, "minFreeGb": 6, "pauseOutsiders": true, "games": ["mygame*"] }`. `"maxSlots": "auto"`
