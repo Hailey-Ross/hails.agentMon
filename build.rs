@@ -177,7 +177,9 @@ fn main() {
     println!("cargo:rerun-if-env-changed=AGENTMON_EMBED_RUN");
     let embedded = out.join("agentmon-run.exe");
     if std::env::var("AGENTMON_EMBED_RUN").as_deref() == Ok("1") {
-        let run = out.ancestors().nth(3).expect("profile folder").join("agentmon-run.exe");
+        // OUT_DIR is <profile>\build\<package>-<hash>\out, or <profile>\build\<package>\<hash>\out in newer cargo.
+        let profile = out.ancestors().find(|p| p.file_name().is_some_and(|n| n == "build")).and_then(|p| p.parent()).expect("profile folder");
+        let run = profile.join("agentmon-run.exe");
         println!("cargo:rerun-if-changed={}", run.display());
         std::fs::copy(&run, &embedded).unwrap_or_else(|e| panic!("AGENTMON_EMBED_RUN=1 needs {} built first: {e}", run.display()));
     } else {
