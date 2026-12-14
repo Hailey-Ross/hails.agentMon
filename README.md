@@ -89,10 +89,13 @@ You can take anything out of the queue yourself, so agents don't have to: on the
 queue card on the Hive page) each entry has a button. **Cancel** takes a waiting entry out of line, **Stop** ends a
 running command or batch (or a build started outside the gate) with everything under it, and **Release** frees a
 held slot. Click it twice (the first click asks "Sure?"). The agent's `agentmon-run` then prints that you canceled it
-and exits with code **4**, so the agent knows not to just start it again.
+and exits with code **4**, so the agent knows not to just start it again. Only your click does that: the widget
+marks the entry as canceled by you, and an entry that disappears any other way is put back in its place, so an
+agent never gets exit 4 by mistake.
 
 Exit codes: the command's own; 2 bad arguments; 3 gave up (`--wait-max`); 4 canceled from the widget.
-`%LOCALAPPDATA%\agentMon\gate.log` records every entry that leaves the queue and why.
+`%LOCALAPPDATA%\agentMon\gate.log` records every entry that leaves the queue, why, and which program removed it
+(finished, released, canceled by you, or put back).
 
 Settings (optional) go in `%LOCALAPPDATA%\agentMon\gate.json`, for example
 `{ "maxSlots": 1, "maxCpu": 70, "minFreeGb": 6, "pauseOutsiders": true, "games": ["mygame*"] }`. `"maxSlots": "auto"`
@@ -122,6 +125,7 @@ restarts the widget if it was open. Run it again after pulling changes. Build ou
 - `src/live.rs`: every second, natively: open sessions, their sub-agents and work, other agents, jobs, the kitten.
 - `src/scan.rs`: every minute: projects, recent sessions, git (only re-read when something may have changed), PRs.
 - `src/gate.rs`, `src/bin/agentmon-run.rs`: the build gate.
+- `src/gpu.rs`: GPU load and video memory for the queue gauges (Windows performance counters, no extra library).
 - `src/focus.rs`: bring a session's window to the front. `src/update.rs`: self-update from releases.
 - `build.rs`: draws the app icon in code (tiny-skia) at every Windows size and embeds it in the exe.
 - `index.html`, `board.js`, `board.css`, `fonts/`: the hive UI, built into the exe.

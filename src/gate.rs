@@ -8,8 +8,9 @@
 //! - One heavy job at a time by default; gate.json "maxSlots" sets another number, or "auto" to scale with the
 //!   machine (about one per 8 cores and 16 GB, 1 to 4).
 //!
-//! Everything lives in %LOCALAPPDATA%\agentMon: queue\*.json (tickets), gate.json (settings, optional),
-//! gate-paused.json (what the widget paused).
+//! Everything lives in %LOCALAPPDATA%\agentMon: queue\*.json (tickets), queue\*.canceled (the user canceled that
+//! ticket from the widget), gate.json (settings, optional), gate-paused.json (what the widget paused), gate.log
+//! (every ticket removal and why).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
