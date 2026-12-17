@@ -296,7 +296,7 @@ pub fn outsiders(procs: &[Proc], cfg: &Config, runners: &HashSet<u32>) -> Vec<Ou
     let heavy = |p: &Proc| matches(&p.exe, &cfg.builds) || matches(&p.exe, &cfg.games);
     let mut out = Vec::new();
     'next: for p in procs {
-        if !heavy(p) {
+        if !heavy(p) || left_behind_node(p, &by, || crate::live::cmdline(p.pid)) {
             continue;
         }
         // Skip it when an ancestor is heavy (it is part of that job) or a gated runner (it is that job).
@@ -320,6 +320,14 @@ pub fn outsiders(procs: &[Proc], cfg: &Config, runners: &HashSet<u32>) -> Vec<Ou
     }
     out.sort_by_key(|o| o.started);
     out
+}
+
+/// An MSBuild node that node reuse kept alive after the build that started it ended. It idles until a new build
+/// (counted on its own) reuses it, so it is not a job.
+fn left_behind_node(p: &Proc, by: &HashMap<u32, &Proc>, cmd: impl FnOnce() -> Option<String>) -> bool {
+    p.exe == "msbuild.exe"
+        && by.get(&p.ppid).is_none_or(|_| started_ms(p.ppid) > started_ms(p.pid))
+        && cmd().is_some_and(|c| c.to_lowercase().contains("/nodemode:"))
 }
 
 /// Every process in the tree under `root`, root first.
@@ -584,6 +592,14 @@ impl Keeper {
         let before = self.paused.len();
         self.paused.retain(|root, _| alive.contains_key(root));
         self.released.retain(|root| alive.contains_key(root));
+        // A paused process that no longer counts as a build (an MSBuild node left behind) is resumed.
+        self.paused.retain(|root, (pids, _)| {
+            let keep = outs.iter().any(|o| o.pid == *root);
+            if !keep {
+                set_suspended(pids, false);
+            }
+            keep
+        });
         changed |= before != self.paused.len();
 
         let running_tickets = tickets.iter().filter(|t| t.running).count();
@@ -794,5 +810,17 @@ mod tests {
         assert!(o.contains(&11) && o.contains(&20), "{o:?}");
         assert!(!o.contains(&12), "rustc under cargo belongs to the cargo job");
         assert!(!o.contains(&31), "a gated build is not an outsider");
+    }
+
+    #[test]
+    fn an_msbuild_node_left_behind_is_not_a_job() {
+        let p = |pid, ppid, exe: &str| Proc { pid, ppid, exe: exe.into() };
+        let node = || Some(r#""MSBuild.exe" /noautoresponse /nologo /nodemode:1 /nodeReuse:true /low:false"#.to_string());
+        let procs = [p(4_000_001, 4_000_000, "msbuild.exe"), p(4_000_002, 4_000_000, "cargo.exe")];
+        let by: HashMap<u32, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
+        assert!(left_behind_node(&procs[0], &by, node), "its build ended");
+        assert!(!left_behind_node(&procs[0], &by, || Some("msbuild.exe app.sln".into())), "a build run on its own counts");
+        assert!(!left_behind_node(&procs[0], &by, || None), "unknown command line counts");
+        assert!(!left_behind_node(&procs[1], &by, node), "only MSBuild");
     }
 }
