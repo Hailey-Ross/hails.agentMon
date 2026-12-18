@@ -508,11 +508,17 @@
   function layoutHive() {
     const hero = $('hero'), cv = $('hivecv');
     if (!hero || !cv) return;
-    const w = hero.clientWidth, h = hero.clientHeight;
+    // The canvas keeps the full banner's height; the compact banner shows its top part, with the sessions' cells
+    // lined up in one row under its text (placeCells). H.mt eases between the two (drawFrame).
+    const w = hero.clientWidth, h = cv.clientHeight, cs = getComputedStyle(hero);
     map.w = w; map.h = h; map.dpr = window.devicePixelRatio || 1;
-    // The compact banner shows the whole hive smaller; cells are placed for the full banner either way.
-    const full = parseFloat(getComputedStyle(hero).getPropertyValue('--hero-h')) || HH, sFull = Math.max(w / HW, full / HH);
-    map.s = hero.classList.contains('mini') ? h / HH : Math.max(w / HW, h / HH);
+    H.mini = hero.classList.contains('mini');
+    if (hero !== H.heroEl) { H.heroEl = hero; H.mt = H.mini ? 1 : 0; }
+    const strip = hero.querySelector('.hello.strip');
+    map.rowTop = strip ? strip.offsetTop + strip.offsetHeight + 4 : 0;
+    map.miniH = parseFloat(cs.getPropertyValue('--mini-h')) || 112;
+    const sFull = Math.max(w / HW, h / HH);
+    map.s = sFull;
     map.ox = w - HW * map.s;
     map.oy = (h - HH * map.s) / 2;
     const pw = Math.round(w * map.dpr), ph = Math.round(h * map.dpr);
@@ -628,7 +634,7 @@
     const hx = [-18, 18, 0, -9, 9][i % 5] + bx * 0.6, hy = [8, 6, 16, 20, 20][i % 5] + by * 0.5;
     const P = 13 + (st2.seed % 900) / 100, u = (time + ((st2.seed >>> 3) % 977) / 977 * P) / P;
     const n = Math.floor(u), k = u - n;
-    if (cell.stuck || k < 0.32) return { x: hx, y: hy, dir: d, pollen: 0, away: false };
+    if (H.mt > 0 || cell.stuck || k < 0.32) return { x: hx, y: hy, dir: d, pollen: 0, away: false };
     if (k >= 0.84) return { x: hx, y: hy, dir: d, pollen: Math.max(0, 1 - (k - 0.84) / 0.1), away: false };
     const r = rng((st2.seed ^ Math.imul(n + 1, 0x9e3779b1)) >>> 0);
     const side = r() < 0.5 ? -1 : 1;
@@ -712,7 +718,7 @@
       c.fillStyle = cell.key === 'asks' ? col.bad : col.ready;
       c.fillText(cell.key === 'asks' ? '?' : '✓', 0, cell.key === 'asks' ? 2 : -2);
     }
-    const lab = label(cell.name);
+    const lab = label(cell.name, H.mt > 0.5 ? 1.3 : 1);
     c.drawImage(lab.cv, -lab.w / 2, R * 0.52 - lab.base, lab.w, lab.h);
     // The session's bee (after its flight has landed) and a small worker bee per sub-agent.
     if (cell.key === 'busy' && cell.landing <= now) {
@@ -728,15 +734,15 @@
   }
   // A cell's name, drawn once into a small image at the canvas's pixel scale (text shaping every frame is costly).
   const labels = new Map();
-  function label(name) {
-    const k = map.dpr * map.s, key = name + '|' + k.toFixed(3);
+  function label(name, size) {
+    const k = H.labelK || map.dpr * map.s, key = name + '|' + k.toFixed(3) + '|' + size;
     let l = labels.get(key);
     if (l) return l;
     if (labels.size > 64) labels.clear();
-    const font = '700 10.5px Figtree, Segoe UI, sans-serif';
+    const font = `700 ${(10.5 * size).toFixed(1)}px Figtree, Segoe UI, sans-serif`;
     const m = document.createElement('canvas').getContext('2d');
     m.font = font;
-    const w = Math.ceil(m.measureText(name).width) + 8, h = 18, base = 13;
+    const w = Math.ceil(m.measureText(name).width) + 8, h = Math.ceil(18 * size), base = Math.round(13 * size);
     const cv = document.createElement('canvas');
     cv.width = Math.max(1, Math.ceil(w * k)); cv.height = Math.ceil(h * k);
     const c = cv.getContext('2d');
@@ -776,9 +782,27 @@
     if (down === scrolledDown) return;
     scrolledDown = down;
     const h = $('hero');
-    if (h && tall.matches && shownView === 'home') { h.classList.toggle('mini', down); h.classList.toggle('held', down); }
+    if (h && tall.matches && shownView === 'home') {
+      h.classList.toggle('mini', down); h.classList.toggle('held', down);
+      layoutHive();
+      clearTimeout(frameTimer); frameTimer = 0; wakeHive();
+    }
   }, { passive: true });
   tall.addEventListener('change', () => render(false));
+  // The compact banner: the open sessions' cells side by side under the text, as large as the strip allows.
+  const ROW = 2 * R + 12, ROW_H = Math.sqrt(3) * R + 8;
+  // Each cell's place on screen (pixels) and scale, eased from the honeycomb (e 0) to the row (e 1).
+  function placeCells(e) {
+    const n = Math.max(1, H.cells.length);
+    const rs = Math.min(1, (map.miniH - map.rowTop - 8) / ROW_H, (map.w - 36) / (n * ROW));
+    const rox = (map.w - n * ROW * rs) / 2, roy = map.rowTop;
+    H.labelK = map.dpr * Math.max(map.s, rs);
+    return H.cells.map((cell, i) => {
+      const fx = map.ox + cell.x * map.s, fy = map.oy + cell.y * map.s;
+      const rx = rox + (i * ROW + ROW / 2) * rs, ry = roy + (ROW_H / 2 + 2) * rs;
+      return { cell, px: fx + (rx - fx) * e, py: fy + (ry - fy) * e, s: map.s + (rs - map.s) * e };
+    });
+  }
   function frame(nowMs) {
     const t0 = performance.now();
     drawFrame(nowMs);
@@ -795,17 +819,34 @@
     if (outOfView) { later(500); return; }
     const now = Date.now(), time = nowMs / 1000;
     if (!H.colors) H.colors = cssColors();
+    // Full <-> compact: H.mt runs 0..1 over 400 ms with the banner's own height change (board.css).
+    const goal = H.mini ? 1 : 0;
+    if (H.mt !== goal) {
+      const step = Math.min(64, nowMs - (H.mtAt || nowMs)) / 400 || 1 / 24;
+      H.mt = goal > H.mt ? Math.min(1, H.mt + step) : Math.max(0, H.mt - step);
+    }
+    H.mtAt = nowMs;
+    const e = 1 - Math.pow(1 - H.mt, 4);
+    H.drawn = placeCells(e);
     if (!H.bg) drawBackground(cv);
     const c = cv.getContext('2d');
     c.setTransform(1, 0, 0, 1, 0, 0);
     c.clearRect(0, 0, cv.width, cv.height);
-    c.drawImage(H.bg, 0, 0);
-    c.setTransform(map.dpr * map.s, 0, 0, map.dpr * map.s, map.dpr * map.ox, map.dpr * map.oy);
+    if (e < 1) { c.globalAlpha = 1 - e; c.drawImage(H.bg, 0, 0); c.globalAlpha = 1; }
     H.away = [];
-    for (const cell of H.cells) drawCell(c, cell, now, time);
-    // Foraging workers fly over every cell, so they are drawn after all of them.
-    for (const [st2, w] of H.away) drawBee(c, st2, w.x, w.y, time, 0.62, w.dir, false, w.pollen);
-    drawFlights(c, now, time);
+    if (e === 0) {
+      c.setTransform(map.dpr * map.s, 0, 0, map.dpr * map.s, map.dpr * map.ox, map.dpr * map.oy);
+      for (const cell of H.cells) drawCell(c, cell, now, time);
+      // Foraging workers fly over every cell, so they are drawn after all of them.
+      for (const [st2, w] of H.away) drawBee(c, st2, w.x, w.y, time, 0.62, w.dir, false, w.pollen);
+      drawFlights(c, now, time);
+    } else {
+      for (const d of H.drawn) {
+        c.setTransform(map.dpr * d.s, 0, 0, map.dpr * d.s, map.dpr * d.px, map.dpr * d.py);
+        drawCell(c, { ...d.cell, x: 0, y: 0 }, now, time);
+      }
+    }
+    if (H.mt !== goal) { rafId = requestAnimationFrame(frame); return; }
     // Frame budget: 30 a second while you use the widget, 8 while bees work or fly and it is not focused, 4 calm.
     const lively = H.cells.some((x) => x.key === 'busy' || x.subs.length) || H.flights.length;
     const fps = document.hasFocus() || H.hover ? 30 : lively ? 8 : 4;
@@ -816,9 +857,12 @@
   // Pointer: hover lifts a cell, click brings its session's window to the front.
   function cellUnder(e) {
     const cv = $('hivecv'), rc = cv.getBoundingClientRect();
-    const x = (e.clientX - rc.left - map.ox) / map.s, y = (e.clientY - rc.top - map.oy) / map.s;
-    let best = null, bd = R * 0.9;
-    for (const cell of H.cells) { const d = Math.hypot(x - cell.x, y - cell.y); if (d < bd) { bd = d; best = cell; } }
+    const x = e.clientX - rc.left, y = e.clientY - rc.top;
+    let best = null, bd = Infinity;
+    for (const d of H.drawn || []) {
+      const dist = Math.hypot(x - d.px, y - d.py);
+      if (dist < R * 0.9 * d.s && dist < bd) { bd = dist; best = d.cell; }
+    }
     return best;
   }
   view.addEventListener('pointermove', (e) => {
@@ -853,8 +897,13 @@
     if (st.agents.length) parts.push(`<b>${st.agents.length}</b> other agent${st.agents.length === 1 ? '' : 's'}`);
     const done = Object.values(hive.cells).filter((c) => !c.sid).length;
     if (done) parts.push(`<b>${done}</b> cell${done === 1 ? '' : 's'} finished`);
+    const short = [`<b>${st.running.length}</b> open`];
+    if (st.busy.length) short.push(`<b>${st.busy.length}</b> working`);
+    if (st.asks.length) short.push(`<b>${st.asks.length}</b> asking`);
+    if (st.ready.length) short.push(`<b>${st.ready.length}</b> ready`);
     return `<section class="hero${mode ? ' ' + mode : ''}" data-key="hero" id="hero">${hiveLayers(st)}
-      <div class="hello"><h1>${greet}</h1><p class="date">${esc(new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' }))}</p><p>${parts.join(' · ')}</p></div></section>`;
+      <div class="hello full"><h1>${greet}</h1><p>${esc(new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' }))}</p><p>${parts.join(' · ')}</p></div>
+      <div class="hello strip" aria-hidden="true"><h1>${greet}</h1><p>${short.join(' · ')}</p></div></section>`;
   }
   // Flights: a bee moving to its new cell, and now and then a forager crossing the hive.
   function runMoves() {
