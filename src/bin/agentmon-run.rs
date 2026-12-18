@@ -10,6 +10,8 @@
 //!          --exclusive      keep every other job out while this runs (timing-sensitive work)
 //!          --lock NAME      never run at the same time as another job with this lock (repeatable);
 //!                           --lock auto = the git repo of the current folder
+//!          --after-game     wait while the user plays a game: keep this place in line (others behind may go
+//!                           first meanwhile), then take the next free slot when the game ends
 //!          --wait-max MIN   give up after waiting this many minutes (exit 3)
 //!          --keep-going     (batch) run the rest after a failure
 //!
@@ -37,7 +39,7 @@ use std::time::{Duration, Instant};
 use gate::{Config, CpuMeter, Ticket};
 
 fn usage() -> ExitCode {
-    eprintln!("usage: agentmon-run [--session NAME] [--exclusive] [--lock NAME] [--wait-max MIN] -- <command> [args...]");
+    eprintln!("usage: agentmon-run [--session NAME] [--exclusive] [--lock NAME] [--after-game] [--wait-max MIN] -- <command> [args...]");
     eprintln!("       agentmon-run batch [OPTIONS] [--keep-going] -- \"<cmd>\" \"<cmd>\" ...");
     eprintln!("       agentmon-run hold [OPTIONS] [--for 30m]");
     eprintln!("       agentmon-run release | status");
@@ -84,6 +86,7 @@ struct Opts {
     wait_max: Option<Duration>,
     keep_going: bool,
     hold_for: u64,
+    after_game: bool,
 }
 
 fn repo_root(cwd: &str) -> Option<String> {
@@ -146,8 +149,24 @@ fn wait_turn(ticket: &mut Ticket, opts: &Opts) -> Result<(), u8> {
         let paused: HashSet<u32> = gate::read_paused(&gate::paused_file()).into_keys().collect();
         let outs = gate::outsiders(&procs, &cfg, &runners);
         let jobs = tickets.iter().filter(|t| t.running).count() + outs.iter().filter(|o| !paused.contains(&o.pid)).count();
-        let ahead = tickets.iter().filter(|t| !t.running && (t.created, t.pid) < (ticket.created, ticket.pid)).count();
+        // During a game, --after-game entries keep their place without holding up the line behind them.
+        let game = gate::gaming_now();
+        let ahead = tickets.iter().filter(|t| !t.running && !gate::parked(t, game.is_some()) && (t.created, t.pid) < (ticket.created, ticket.pid)).count();
         let now = gate::now_ms();
+        if let Some(g) = game.as_deref().filter(|_| ticket.after_game) {
+            let note = format!("waiting for {g} to end; keeps its place and takes the next free slot after the game");
+            if note != last_note || last_print.elapsed() > Duration::from_secs(300) {
+                eprintln!("agentmon-run: {note}");
+                last_note = note;
+                last_print = Instant::now();
+            }
+            if opts.wait_max.is_some_and(|w| began.elapsed() > w) {
+                eprintln!("agentmon-run: gave up after waiting {} min", began.elapsed().as_secs() / 60);
+                let _ = std::fs::remove_file(&ticket.path);
+                return Err(3);
+            }
+            continue;
+        }
         if ahead == 0 && gate::admissible(ticket, &tickets, &cfg, &m, load, jobs, gate::last_admit(), now) {
             // One admission at a time across all runners: a lock file only one of them can create.
             let lock_path = gate::dir().join("gate-admit.lock");
@@ -224,7 +243,7 @@ fn main() -> ExitCode {
         None => (args.clone(), Vec::new()),
     };
     let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
-    let mut o = Opts { session: std::env::var("KITTEN_SESSION").unwrap_or_default(), exclusive: false, locks: Vec::new(), wait_max: None, keep_going: false, hold_for: 30 * 60_000 };
+    let mut o = Opts { session: std::env::var("KITTEN_SESSION").unwrap_or_default(), exclusive: false, locks: Vec::new(), wait_max: None, keep_going: false, hold_for: 30 * 60_000, after_game: false };
     let mut i = 0;
     while i < opt_args.len() {
         let next = opt_args.get(i + 1).cloned();
@@ -241,6 +260,7 @@ fn main() -> ExitCode {
             ("--wait-max", Some(v)) => { o.wait_max = v.parse::<u64>().ok().map(|m| Duration::from_secs(m * 60)); i += 1; }
             ("--for", Some(v)) => { o.hold_for = parse_duration(&v).unwrap_or(30 * 60_000).clamp(60_000, 8 * 3_600_000); i += 1; }
             ("--exclusive", _) => o.exclusive = true,
+            ("--after-game", _) => o.after_game = true,
             ("--keep-going", _) => o.keep_going = true,
             _ => return usage(),
         }
@@ -262,7 +282,7 @@ fn main() -> ExitCode {
             }
             for t in &tickets {
                 let state = if t.running { "running" } else { "waiting" };
-                let extra = [if t.exclusive { "exclusive" } else { "" }, if t.locks.is_empty() { "" } else { "locked" }].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(", ");
+                let extra = [if t.exclusive { "exclusive" } else { "" }, if t.locks.is_empty() { "" } else { "locked" }, if t.after_game { "after game" } else { "" }].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(", ");
                 println!("{state:8} {:6} {:24} {}{}", t.kind, t.session, t.cmd, if extra.is_empty() { String::new() } else { format!("  ({extra})") });
             }
             return ExitCode::SUCCESS;
@@ -301,7 +321,7 @@ fn main() -> ExitCode {
         let mut t = Ticket {
             path: gate::queue_dir().join(format!("{created}-{owner}-hold.json")),
             pid: owner, created, session: o.session.clone(), cwd, cmd: "(reserved for a series of commands)".into(),
-            kind: "hold".into(), exclusive: o.exclusive, locks: o.locks.clone(), waiter: me, ..Default::default()
+            kind: "hold".into(), exclusive: o.exclusive, locks: o.locks.clone(), waiter: me, after_game: o.after_game, ..Default::default()
         };
         gate::write_ticket(&t);
         match wait_turn(&mut t, &o) {
@@ -322,7 +342,7 @@ fn main() -> ExitCode {
         let mut t = Ticket {
             path: gate::queue_dir().join(format!("{created}-{me}.json")),
             pid: me, created, session: o.session.clone(), cwd, cmd: cmd.join(" "),
-            kind: mode.clone(), exclusive: o.exclusive, locks: o.locks.clone(), waiter: me, ..Default::default()
+            kind: mode.clone(), exclusive: o.exclusive, locks: o.locks.clone(), waiter: me, after_game: o.after_game, ..Default::default()
         };
         gate::write_ticket(&t);
         match wait_turn(&mut t, &o) {

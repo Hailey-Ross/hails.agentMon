@@ -1130,7 +1130,8 @@
       const when = eta == null ? (i ? `after ${i} ahead` : 'next') : eta < 45 ? 'starts any moment' : `starts in about ${fmt(eta)}`;
       const what = w.kind === 'hold' ? 'a slot for a series of commands' : w.cmd;
       const tags = [w.kind === 'hold' ? tag('busy', 'hold') : w.kind === 'batch' ? tag('good', 'batch') : '', w.exclusive ? tag('bad', 'exclusive') : '',
-        (w.locks || []).length ? tag('plain', 'lock: ' + w.locks.map((l) => l.split(/[\\/]/).pop()).join(', ')) : '', tag('plain', when)].join('');
+        (w.locks || []).length ? tag('plain', 'lock: ' + w.locks.map((l) => l.split(/[\\/]/).pop()).join(', ')) : '',
+        w.afterGame ? tag('ready', g.gaming ? 'after the game · keeps its place' : 'after a game') : '', tag('plain', when)].join('');
       return `<div class="row warn${pid ? ' focusable' : ''}" data-key="w-${w.pid}"${pid ? ` data-pid="${pid}" data-hint="${esc(proj(w))}"` : ''}><span class="qpos">${i + 1}</span><div class="row-main">
         <div class="row-top"><b>${esc(who(w))}</b><span class="when">waiting ${esc(fmt((Date.now() - w.created) / 1000))}</span>${qAct('cancel:' + w.id, 'Cancel')}</div>
         <div class="sub mono-line">${esc(what)}</div><div class="tags">${tags}</div></div></div>`;

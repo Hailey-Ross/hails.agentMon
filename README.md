@@ -74,6 +74,7 @@ agentmon-run release --session tests                     # give it back (or it e
 agentmon-run batch -- "cargo test -p a" "cargo test -p b"   # one slot, commands back to back (--keep-going)
 agentmon-run --exclusive -- my-perf-test.exe               # waits for a clear machine, keeps it clear
 agentmon-run --lock auto -- cargo test                     # never alongside another job in this repo
+agentmon-run --after-game -- cargo build --release         # not while you play; first in line once the game ends
 agentmon-run status                                        # the queue
 ```
 
@@ -93,6 +94,11 @@ closes, each job gets back the priority it had. A game is any program running fr
 do not count. Add other games to `"play"` in `gate.json` (below): an exe name, or a full exe path when the same exe
 also runs from other folders that are not you playing. The Queue page shows a **game mode** tag while it is on, and
 `gate.log` records when it starts and ends. It needs the widget running.
+
+Work that should not run while you play at all can wait for the game to end: `agentmon-run --after-game -- <command>`
+(also for `batch` and `hold`). During a game such an entry keeps its place in line without holding it up, so
+entries behind it can still run (at Low priority). When the game ends it is ahead of everything queued after it and
+takes the next free slot. With no game running it is an ordinary entry. The Queue page tags it **after the game**.
 
 ![The orchestration queue with Stop and Cancel buttons](docs/queue.png)
 

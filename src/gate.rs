@@ -8,7 +8,8 @@
 //! - One heavy job at a time by default; gate.json "maxSlots" sets another number, or "auto" to scale with the
 //!   machine (about one per 8 cores and 16 GB, 1 to 4).
 //! - Game mode: while the user plays a game (a program in a game library folder, or one on gate.json "play"),
-//!   every running job drops to Idle priority, and gets its own priority back when the game ends.
+//!   every running job drops to Idle priority, and gets its own priority back when the game ends. The widget
+//!   publishes the game in gaming.json; `--after-game` entries wait while it is there (see `parked`).
 //!
 //! Everything lives in %LOCALAPPDATA%\agentMon: queue\*.json (tickets), queue\*.canceled (the user canceled that
 //! ticket from the widget), gate.json (settings, optional), gate-paused.json (what the widget paused), gate.log
@@ -204,6 +205,29 @@ pub struct Ticket {
     /// The agentmon-run process waiting for this ticket's turn (for a hold it differs from `pid`). A waiting
     /// ticket whose waiter is gone is dropped, or nothing would ever admit it and it would block the line.
     pub waiter: u32,
+    /// Waits while the user plays a game: keeps its place in line without blocking it, and takes the next free
+    /// slot once the game ends (see `parked`).
+    pub after_game: bool,
+}
+
+/// A waiting after-game ticket during a game: it keeps its place but lets the line move past it.
+pub fn parked(t: &Ticket, gaming: bool) -> bool {
+    gaming && t.after_game && !t.running
+}
+
+fn gaming_file() -> PathBuf {
+    dir().join("gaming.json")
+}
+
+/// The game the user is playing, as the widget last saw it (none when the widget that wrote it is gone).
+#[allow(dead_code)]
+pub fn gaming_now() -> Option<String> {
+    let v: Value = serde_json::from_slice(&std::fs::read(gaming_file()).ok()?).ok()?;
+    let pid = v["pid"].as_u64()? as u32;
+    if ended(pid) {
+        return None;
+    }
+    v["game"].as_str().map(str::to_string)
 }
 
 pub fn queue_dir() -> PathBuf {
@@ -306,6 +330,7 @@ pub fn read_tickets(alive: &HashMap<u32, &Proc>) -> Vec<Ticket> {
             locks: v["locks"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
             expires,
             waiter,
+            after_game: v["afterGame"].as_bool().unwrap_or(false),
         });
     }
     out.sort_by_key(|t| (t.created, t.pid));
@@ -321,7 +346,7 @@ pub fn ticket_id(t: &Ticket) -> String {
 pub fn write_ticket(t: &Ticket) {
     let v = json!({ "pid": t.pid, "created": t.created, "session": t.session, "cwd": t.cwd, "cmd": t.cmd,
         "state": if t.running { "running" } else { "waiting" }, "started": t.started,
-        "kind": t.kind, "exclusive": t.exclusive, "locks": t.locks, "expires": t.expires, "waiter": t.waiter });
+        "kind": t.kind, "exclusive": t.exclusive, "locks": t.locks, "expires": t.expires, "waiter": t.waiter, "afterGame": t.after_game });
     let tmp = t.path.with_extension("tmp");
     if std::fs::write(&tmp, v.to_string()).is_ok() {
         let _ = std::fs::rename(&tmp, &t.path);
@@ -599,13 +624,15 @@ pub struct Keeper {
     games_seen: HashMap<(u32, String), bool>,
     /// Jobs lowered to Idle while a game runs: pid -> the priority class it had.
     lowered: HashMap<u32, u32>,
+    /// The game last published in gaming.json.
+    gaming: Option<String>,
 }
 
 impl Keeper {
     pub fn new() -> Self {
         resume_leftovers();
         Keeper { cfg: Config::load(), cfg_read: now_ms(), cpu: CpuMeter::default(), paused: HashMap::new(), released: HashSet::new(),
-            games_seen: HashMap::new(), lowered: HashMap::new() }
+            games_seen: HashMap::new(), lowered: HashMap::new(), gaming: None }
     }
 
     /// Resume everything this keeper paused and give lowered jobs their priority back (the widget is closing).
@@ -616,6 +643,8 @@ impl Keeper {
         self.paused.clear();
         let _ = std::fs::remove_file(paused_file());
         self.restore_priorities();
+        let _ = std::fs::remove_file(gaming_file());
+        self.gaming = None;
     }
 
     fn restore_priorities(&mut self) {
@@ -651,7 +680,16 @@ impl Keeper {
     fn game_mode(&mut self, procs: &[Proc], tickets: &[Ticket], outs: &[Outsider]) -> Option<String> {
         let alive: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
         self.lowered.retain(|pid, _| alive.contains(pid));
-        let Some(game) = self.playing(procs) else {
+        let game = self.playing(procs);
+        // agentmon-run reads this to hold --after-game entries until the game ends.
+        if game != self.gaming {
+            match &game {
+                Some(g) => { let _ = std::fs::write(gaming_file(), json!({ "game": g, "pid": std::process::id() }).to_string()); }
+                None => { let _ = std::fs::remove_file(gaming_file()); }
+            }
+            self.gaming = game.clone();
+        }
+        let Some(game) = game else {
             if !self.lowered.is_empty() {
                 log("game ended: jobs back to their own priority");
                 self.restore_priorities();
@@ -752,7 +790,8 @@ impl Keeper {
             // Resume: the longest-paused build first, once there is room and no queued ticket was there before it.
             let active = running_tickets + outs.iter().filter(|o| !self.paused.contains_key(&o.pid)).count();
             if let Some((&root, &(_, at))) = self.paused.iter().min_by_key(|(_, (_, at))| *at) {
-                let ticket_first = tickets.iter().any(|t| !t.running && t.created < at);
+                let gaming = self.gaming.is_some();
+                let ticket_first = tickets.iter().any(|t| !t.running && !parked(t, gaming) && t.created < at);
                 // A pause never lasts more than 20 minutes, whatever else is running.
                 let overdue = now.saturating_sub(at) > 20 * 60_000;
                 if overdue || (!ticket_first && room(&self.cfg, &m, load, active, last_admit(), now)) {
@@ -793,7 +832,8 @@ impl Keeper {
         let waiting: Vec<Value> = tickets
             .iter()
             .filter(|t| !t.running)
-            .map(|t| json!({ "id": ticket_id(t), "pid": t.pid, "session": t.session, "cmd": t.cmd, "created": t.created, "kind": t.kind, "exclusive": t.exclusive, "locks": t.locks }))
+            .map(|t| json!({ "id": ticket_id(t), "pid": t.pid, "session": t.session, "cmd": t.cmd, "created": t.created, "kind": t.kind, "exclusive": t.exclusive, "locks": t.locks,
+                "afterGame": t.after_game }))
             .collect();
         json!({
             // Rounded so the page only redraws when something worth seeing moved.
@@ -810,6 +850,15 @@ mod tests {
 
     fn cfg() -> Config {
         Config { builds: vec!["cargo.exe".into()], games: vec!["skate3rust*".into()], max_cpu: 70.0, min_free_gb: 6.0, max_slots: Some(2), ramp_secs: 30, pause_outsiders: true, play: vec![] }
+    }
+
+    #[test]
+    fn an_after_game_entry_steps_aside_only_while_a_game_runs() {
+        let t = Ticket { after_game: true, ..Default::default() };
+        assert!(parked(&t, true));
+        assert!(!parked(&t, false));
+        assert!(!parked(&Ticket { after_game: true, running: true, ..Default::default() }, true));
+        assert!(!parked(&Ticket::default(), true));
     }
 
     #[test]
