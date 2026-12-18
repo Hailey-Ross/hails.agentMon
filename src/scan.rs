@@ -38,6 +38,12 @@ fn run(program: &str, args: &[&str]) -> Option<String> {
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Like `run`, but stdout also when it exits with an error (gh api: a 304, or GraphQL errors next to data).
+fn run_any(program: &str, args: &[&str]) -> Option<String> {
+    let out = Command::new(program).args(args).creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS).output().ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).into_owned()).filter(|s| !s.is_empty())
+}
+
 fn read_head(p: &Path, n: usize) -> String {
     let mut buf = vec![0u8; n];
     let got = std::fs::File::open(p).and_then(|mut f| f.read(&mut buf)).unwrap_or(0);
@@ -98,8 +104,53 @@ struct GitInfo {
 
 struct GhInfo {
     at: u64,
+    /// Open PRs as the GraphQL query returns them.
     prs: Vec<Value>,
+    /// The newest workflow run (REST shape) and the ETag that answered it.
     run: Option<Value>,
+    etag: String,
+}
+
+fn gh_key(repo: &str, mine_only: bool) -> String {
+    format!("{repo}|{mine_only}")
+}
+
+/// One GraphQL query for the open PRs of every repo in `repos`, aliased r0, r1, ...
+fn pr_query(repos: &[(String, bool)]) -> String {
+    let fields = "number title url headRefName isDraft commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }";
+    let mut q = String::from("query {");
+    for (i, (repo, mine)) in repos.iter().enumerate() {
+        let (owner, name) = repo.split_once('/').unwrap_or((repo, ""));
+        if *mine {
+            q += &format!(" r{i}: search(query: \"repo:{repo} is:pr is:open author:@me\", type: ISSUE, first: 10) {{ nodes {{ ... on PullRequest {{ {fields} }} }} }}");
+        } else {
+            q += &format!(" r{i}: repository(owner: \"{owner}\", name: \"{name}\") {{ pullRequests(states: OPEN, first: 10, orderBy: {{ field: CREATED_AT, direction: DESC }}) {{ nodes {{ {fields} }} }} }}");
+        }
+    }
+    q + " }"
+}
+
+/// The newest workflow run of `repo`, asked with the last ETag: Some((run, etag)) when GitHub sent one, None when
+/// it was unchanged (304) or the call failed (keep what we have).
+fn newest_run(repo: &str, etag: &str) -> Option<(Option<Value>, String)> {
+    let header = format!("If-None-Match: {etag}");
+    let path = format!("repos/{repo}/actions/runs?per_page=1");
+    let mut args = vec!["api", "-i", path.as_str()];
+    if !etag.is_empty() {
+        args.extend(["-H", header.as_str()]);
+    }
+    parse_runs(&run_any("gh", &args)?)
+}
+
+fn parse_runs(out: &str) -> Option<(Option<Value>, String)> {
+    let status = out.lines().next()?;
+    if !status.contains(" 200") {
+        return None;
+    }
+    let (head, body) = out.split_once("\r\n\r\n").or_else(|| out.split_once("\n\n"))?;
+    let etag = head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("etag")).map(|(_, v)| v.trim().to_string())).unwrap_or_default();
+    let v: Value = serde_json::from_str(body.trim()).ok()?;
+    Some((v["workflow_runs"].get(0).cloned(), etag))
 }
 
 pub struct Scanner {
@@ -261,28 +312,37 @@ impl Scanner {
         out
     }
 
-    fn gh_info(&mut self, repo: &str, mine_only: bool, now: u64) -> Option<(Vec<Value>, Option<Value>)> {
-        let key = format!("{repo}|{mine_only}");
-        if let Some(g) = self.gh.get(&key) {
-            if now - g.at < 10 * MIN || !self.have_gh || self.quick {
-                return Some((g.prs.clone(), g.run.clone()));
-            }
-        }
-        // A quick scan never waits on the network; the full scan right after fills PRs and CI in.
+    /// PRs and the newest CI run of every repo whose copy is 10 minutes old: one GraphQL query for all their open
+    /// PRs, and one conditional request per repo for its newest run (GitHub does not count an unchanged answer).
+    /// A quick scan never waits on the network; the full scan right after fills PRs and CI in.
+    fn refresh_gh(&mut self, keys: &[(String, bool)], now: u64) {
         if !self.have_gh || self.quick {
-            return None;
+            return;
         }
-        let mut args = vec!["pr", "list", "-R", repo, "--state", "open", "--limit", "10", "--json", "number,title,url,headRefName,isDraft,statusCheckRollup"];
-        if mine_only {
-            args.extend(["--author", "@me"]);
+        let stale: Vec<(String, bool)> = keys
+            .iter()
+            .filter(|(r, m)| r.chars().all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c)) && self.gh.get(&gh_key(r, *m)).is_none_or(|g| now - g.at >= 10 * MIN))
+            .cloned()
+            .collect();
+        if stale.is_empty() {
+            return;
         }
-        let prs: Vec<Value> = run("gh", &args).and_then(|o| serde_json::from_str(&o).ok()).unwrap_or_default();
-        let runs: Vec<Value> = run("gh", &["run", "list", "-R", repo, "-L", "1", "--json", "status,conclusion,workflowName,headBranch,createdAt,url"])
-            .and_then(|o| serde_json::from_str(&o).ok())
-            .unwrap_or_default();
-        let run0 = runs.into_iter().next();
-        self.gh.insert(key, GhInfo { at: now, prs: prs.clone(), run: run0.clone() });
-        Some((prs, run0))
+        let data: Option<Value> = run_any("gh", &["api", "graphql", "-f", &format!("query={}", pr_query(&stale))]).and_then(|o| serde_json::from_str(&o).ok());
+        for (i, (repo, mine)) in stale.iter().enumerate() {
+            let key = gh_key(repo, *mine);
+            let old = self.gh.remove(&key);
+            let r = data.as_ref().map(|d| &d["data"][format!("r{i}")]);
+            let nodes = r.and_then(|r| if *mine { r["nodes"].as_array() } else { r["pullRequests"]["nodes"].as_array() });
+            let prs = match nodes {
+                Some(n) => n.iter().filter(|p| p["number"].is_number()).cloned().collect(),
+                None => old.as_ref().map(|g| g.prs.clone()).unwrap_or_default(),
+            };
+            let (run, etag) = match newest_run(repo, old.as_ref().map(|g| g.etag.as_str()).unwrap_or("")) {
+                Some(fresh) => fresh,
+                None => old.map(|g| (g.run, g.etag)).unwrap_or_default(),
+            };
+            self.gh.insert(key, GhInfo { at: now, prs, run, etag });
+        }
     }
 
     /// A scan without GitHub (local files and git only): fast enough for the first paint.
@@ -350,6 +410,7 @@ impl Scanner {
         }
 
         let mut projects = Vec::new();
+        let mut staged = Vec::new();
         let mut seen_logs = Vec::new();
         for g in groups.into_values() {
             let mut logs = g.logs;
@@ -374,46 +435,44 @@ impl Scanner {
             let root = g.root;
             let name = Path::new(&root).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| root.clone());
             let git = self.git_status(&root, last_active, now);
+            // (repo, mine only): PRs of a fork's upstream are only the ones you opened.
+            let repos: Vec<(String, bool)> = if git.is_some() { self.gh_repos(&root, now).into_iter().map(|(remote, repo)| (repo, remote != "origin")).collect() } else { Vec::new() };
+            staged.push((json!({ "name": name, "root": root, "lastActive": last_active, "sessions": sessions, "git": git,
+                "leftOff": left_off(&root, &g.memory) }), repos));
+        }
+        let keys: Vec<(String, bool)> = staged.iter().flat_map(|(_, r)| r.iter().cloned()).collect();
+        self.refresh_gh(&keys, now);
+        for (mut p, repos) in staged {
             let (mut prs, mut runs) = (Vec::new(), Vec::new());
-            if git.is_some() {
-                for (remote, repo) in self.gh_repos(&root, now) {
-                    let Some((p, r)) = self.gh_info(&repo, remote != "origin", now) else { continue };
-                    for pr in p {
-                        prs.push(json!({ "repo": repo, "number": pr["number"], "title": pr["title"], "url": pr["url"], "branch": pr["headRefName"],
-                            "draft": pr["isDraft"].as_bool().unwrap_or(false), "checks": checks(&pr) }));
-                    }
-                    if let Some(r) = r {
-                        let done = r["status"] == "completed";
-                        let result = if !done { "running" } else if r["conclusion"] == "success" { "pass" } else { "fail" };
-                        runs.push(json!({ "repo": repo, "workflow": r["workflowName"], "branch": r["headBranch"], "created": r["createdAt"], "url": r["url"],
-                            "state": if done { r["conclusion"].clone() } else { r["status"].clone() }, "result": result }));
-                    }
+            for (repo, mine) in &repos {
+                let Some(g) = self.gh.get(&gh_key(repo, *mine)) else { continue };
+                for pr in &g.prs {
+                    prs.push(json!({ "repo": repo, "number": pr["number"], "title": pr["title"], "url": pr["url"], "branch": pr["headRefName"],
+                        "draft": pr["isDraft"].as_bool().unwrap_or(false), "checks": checks(pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"].as_str()) }));
+                }
+                if let Some(r) = &g.run {
+                    let done = r["status"] == "completed";
+                    let result = if !done { "running" } else if r["conclusion"] == "success" { "pass" } else { "fail" };
+                    runs.push(json!({ "repo": repo, "workflow": r["name"], "branch": r["head_branch"], "created": r["created_at"], "url": r["html_url"],
+                        "state": if done { r["conclusion"].clone() } else { r["status"].clone() }, "result": result }));
                 }
             }
-            projects.push(json!({ "name": name, "root": root, "lastActive": last_active, "sessions": sessions, "git": git, "prs": prs, "runs": runs,
-                "leftOff": left_off(&root, &g.memory) }));
+            p["prs"] = json!(prs);
+            p["runs"] = json!(runs);
+            projects.push(p);
         }
         self.sums.retain(|p, _| seen_logs.contains(p));
         json!({ "generated": now, "days": self.days, "kitten": [], "projects": projects })
     }
 }
 
-/// A PR's checks: fail, running, pass or none.
-fn checks(pr: &Value) -> &'static str {
-    let roll = pr["statusCheckRollup"].as_array().cloned().unwrap_or_default();
-    if roll.is_empty() {
-        return "none";
-    }
-    let states: Vec<String> = roll
-        .iter()
-        .map(|c| c["conclusion"].as_str().filter(|s| !s.is_empty()).or(c["state"].as_str()).or(c["status"].as_str()).unwrap_or("").to_uppercase())
-        .collect();
-    if states.iter().any(|s| ["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED"].contains(&s.as_str())) {
-        "fail"
-    } else if states.iter().any(|s| ["PENDING", "QUEUED", "IN_PROGRESS", "EXPECTED", "WAITING"].contains(&s.as_str())) {
-        "running"
-    } else {
-        "pass"
+/// A PR's checks from its head commit's rollup state: fail, running, pass or none.
+fn checks(state: Option<&str>) -> &'static str {
+    match state {
+        Some("FAILURE" | "ERROR") => "fail",
+        Some("PENDING" | "EXPECTED") => "running",
+        Some("SUCCESS") => "pass",
+        _ => "none",
     }
 }
 
@@ -465,9 +524,28 @@ mod tests {
 
     #[test]
     fn pr_checks_read_the_rollup() {
-        assert_eq!(checks(&json!({ "statusCheckRollup": [] })), "none");
-        assert_eq!(checks(&json!({ "statusCheckRollup": [{ "conclusion": "SUCCESS" }, { "conclusion": "FAILURE" }] })), "fail");
-        assert_eq!(checks(&json!({ "statusCheckRollup": [{ "conclusion": "", "status": "IN_PROGRESS" }] })), "running");
-        assert_eq!(checks(&json!({ "statusCheckRollup": [{ "conclusion": "SUCCESS" }, { "state": "SUCCESS" }] })), "pass");
+        assert_eq!(checks(None), "none");
+        assert_eq!(checks(Some("FAILURE")), "fail");
+        assert_eq!(checks(Some("ERROR")), "fail");
+        assert_eq!(checks(Some("PENDING")), "running");
+        assert_eq!(checks(Some("SUCCESS")), "pass");
+    }
+
+    #[test]
+    fn runs_read_a_fresh_answer_and_skip_an_unchanged_one() {
+        let fresh = "HTTP/2.0 200 OK\r\nEtag: W/\"abc\"\r\nX-Ratelimit-Used: 1\r\n\r\n{\"workflow_runs\":[{\"name\":\"CI\",\"status\":\"completed\"}]}";
+        let (run, etag) = parse_runs(fresh).expect("a 200 is read");
+        assert_eq!(etag, "W/\"abc\"");
+        assert_eq!(run.unwrap()["name"], "CI");
+        assert!(parse_runs("HTTP/2.0 304 Not Modified\r\nEtag: W/\"abc\"\r\n\r\n").is_none(), "unchanged keeps the cached run");
+        let none = parse_runs("HTTP/2.0 200 OK\r\nEtag: x\r\n\r\n{\"workflow_runs\":[]}").unwrap();
+        assert!(none.0.is_none());
+    }
+
+    #[test]
+    fn one_query_asks_for_every_repo() {
+        let q = pr_query(&[("a/b".into(), false), ("c/d".into(), true)]);
+        assert!(q.contains("r0: repository(owner: \"a\", name: \"b\")"), "{q}");
+        assert!(q.contains("r1: search(query: \"repo:c/d is:pr is:open author:@me\""), "{q}");
     }
 }

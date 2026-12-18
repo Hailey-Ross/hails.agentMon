@@ -30,7 +30,7 @@ use serde_json::{json, Value};
 use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-use tao::platform::windows::IconExtWindows;
+use tao::platform::windows::{IconExtWindows, WindowExtWindows};
 use tao::window::{Icon, ResizeDirection, UserAttentionType, Window, WindowBuilder};
 use wry::http::{header::CONTENT_TYPE, Request, Response, StatusCode};
 use wry::{MemoryUsageLevel, WebContext, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
@@ -74,6 +74,25 @@ enum UserEvent {
     UpdateNow,
     /// A short note for the page (the result of a queue action).
     Note(String),
+    /// The window is fully covered (true) or can be seen again (false).
+    Covered(bool),
+}
+
+/// Tells the page when the window is fully covered, so it stops drawing nobody can see.
+fn start_cover_watch(hwnd: isize, proxy: EventLoopProxy<UserEvent>) {
+    thread::spawn(move || {
+        let mut was = false;
+        loop {
+            thread::sleep(LIVE_EVERY);
+            let covered = !focus::shown(hwnd);
+            if covered != was {
+                was = covered;
+                if proxy.send_event(UserEvent::Covered(covered)).is_err() {
+                    return;
+                }
+            }
+        }
+    });
 }
 
 /// "size:440x760" -> logical width and height, within sane bounds.
@@ -268,6 +287,7 @@ fn main() {
         }
     }
     let window = wb.build(&event_loop).expect("agentMon: could not open its window");
+    start_cover_watch(window.hwnd() as isize, proxy.clone());
 
     let mut web_context = WebContext::new(Some(dir.join("webview")));
     let ipc_proxy = proxy.clone();
@@ -318,7 +338,10 @@ fn main() {
                     None
                 }
                 m => {
-                    if let Some(url) = m.strip_prefix("open:") {
+                    if let Some(p) = m.strip_prefix("perf:") {
+                        let _ = std::fs::write(gate::dir().join("perf.txt"), p);
+                        None
+                    } else if let Some(url) = m.strip_prefix("open:") {
                         open_external(url);
                         None
                     } else if let Some(rest) = m.strip_prefix("focus:") {
@@ -430,6 +453,7 @@ fn main() {
                 }
             }
             Event::UserEvent(UserEvent::Note(t)) => js(format!("window.agentMonNote && window.agentMonNote({})", js_str(&t))),
+            Event::UserEvent(UserEvent::Covered(c)) => js(format!("window.agentMonCovered && window.agentMonCovered({c})")),
             Event::UserEvent(UserEvent::Focused(ok)) => js(format!("window.agentMonFocused && window.agentMonFocused({ok})")),
             Event::UserEvent(UserEvent::Attention) => {
                 if !window.is_focused() {

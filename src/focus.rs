@@ -4,13 +4,37 @@
 
 use std::collections::{HashMap, HashSet};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindow, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    SetForegroundWindow, ShowWindow, GW_OWNER, SW_RESTORE,
+    EnumWindows, GetAncestor, GetWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, SetForegroundWindow, ShowWindow, WindowFromPoint, GA_ROOT, GW_OWNER, SW_RESTORE,
 };
 
 use crate::live::processes;
+
+/// Whether any of `hwnd` can be seen: a 5 x 5 grid of points over the window, each asking which window is on top
+/// there. False while minimized, fully covered, or on another virtual desktop.
+pub fn shown(hwnd: isize) -> bool {
+    let h = hwnd as HWND;
+    let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    // SAFETY: plain window queries on a handle this process owns; RECT and POINT are plain data.
+    unsafe {
+        if IsIconic(h) != 0 || GetWindowRect(h, &mut r) == 0 {
+            return false;
+        }
+        let (w, ht) = (r.right - r.left, r.bottom - r.top);
+        for i in 0..5 {
+            for j in 0..5 {
+                let p = POINT { x: r.left + w * (2 * i + 1) / 10, y: r.top + ht * (2 * j + 1) / 10 };
+                let top = WindowFromPoint(p);
+                if !top.is_null() && GetAncestor(top, GA_ROOT) == h {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
 
 struct Found {
     hwnd: HWND,

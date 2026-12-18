@@ -7,8 +7,9 @@ bee helping out. It also keeps heavy builds from piling up on the machine (the b
 <img src="docs/widget.png" alt="agentMon: the hive, working sessions and the orchestration queue" width="400">
 
 All native Rust and lean: the data is read natively and pushed into a small WebView2 page; the hive is one canvas
-drawn only as often as the motion needs (fewer frames when the widget is not focused or the hive is calm, none when
-it is minimized or scrolled out of view). With sessions working it uses a few percent of one CPU core.
+drawn only as often as the motion needs (30 frames a second while you use it, 8 while bees work, 4 when calm, none
+when it is minimized, covered by other windows or scrolled out of view). With sessions working and the widget
+focused it uses about 10 to 13% of one CPU core.
 
 ## Use it
 
@@ -32,7 +33,8 @@ What it shows:
 - **Sessions**: every open Claude Code window, its sub-agents, what it is running, your last message and Claude's
   last reply.
 - **Projects**: pick one for its sessions, git and worktrees, PRs and CI, and where you left off.
-- **PRs**: open pull requests and each repo's latest CI run (checked every 10 minutes through `gh`).
+- **PRs**: open pull requests and each repo's latest CI run, checked every 10 minutes through `gh`: one query for
+  every repo's PRs, and a CI check per repo that GitHub does not count against your limit when nothing changed.
 - **Queue**: the orchestration queue of the build gate (below): CPU, memory, GPU, video memory (VRAM) and slot
   gauges, what runs now, what waits and when it should start. GPU load and VRAM come from the same Windows
   counters Task Manager uses.
@@ -95,8 +97,9 @@ marks the entry as canceled by you, and an entry that disappears any other way i
 agent never gets exit 4 by mistake.
 
 Exit codes: the command's own; 2 bad arguments; 3 gave up (`--wait-max`); 4 canceled from the widget.
-`%LOCALAPPDATA%\agentMon\gate.log` records every entry that leaves the queue, why, and which program removed it
-(finished, released, canceled by you, or put back).
+`%LOCALAPPDATA%\agentMon\gate.log` records when each entry starts (and how long it waited), when it finishes (exit
+code and run time), every entry that leaves the queue another way and why (released, canceled by you, or put back),
+and which program wrote the line.
 
 Settings (optional) go in `%LOCALAPPDATA%\agentMon\gate.json`, for example
 `{ "maxSlots": 1, "maxCpu": 70, "minFreeGb": 6, "pauseOutsiders": true, "games": ["mygame*"] }`. `"maxSlots": "auto"`

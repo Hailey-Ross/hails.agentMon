@@ -497,6 +497,7 @@
   // cells or bees move in step and nothing visibly repeats.
   const map = { s: 1, ox: 0, oy: 0, w: 0, h: 0, dpr: 1 };
   let relayoutTimer = 0;
+  const perf = { frames: 0, draw: 0, renders: 0, render: 0 };
   const H = { cells: [], capped: [], hover: null, pressed: null, flights: [], bgKey: '', bg: null, colors: null, levels: new Map(), hoverT: new Map(), frozen: new Map() };
   const heroObserver = window.ResizeObserver ? new ResizeObserver(() => layoutHive()) : null;
   let observedHero = null;
@@ -509,13 +510,15 @@
     if (!hero || !cv) return;
     const w = hero.clientWidth, h = hero.clientHeight;
     map.w = w; map.h = h; map.dpr = window.devicePixelRatio || 1;
-    map.s = Math.max(w / HW, h / HH);
+    // The compact banner shows the whole hive smaller; cells are placed for the full banner either way.
+    const full = parseFloat(getComputedStyle(hero).getPropertyValue('--hero-h')) || HH, sFull = Math.max(w / HW, full / HH);
+    map.s = hero.classList.contains('mini') ? h / HH : Math.max(w / HW, h / HH);
     map.ox = w - HW * map.s;
     map.oy = (h - HH * map.s) / 2;
     const pw = Math.round(w * map.dpr), ph = Math.round(h * map.dpr);
     if (cv.width !== pw || cv.height !== ph) { cv.width = pw; cv.height = ph; H.bg = null; }
     // Cells stay in the right half of what is shown (the greeting has the left), whole cells only.
-    const min = Math.max(820, HW - (w / map.s) * 0.5 + R * 0.4);
+    const min = Math.max(820, HW - (w / sFull) * 0.5 + R * 0.4);
     if (Math.abs(min - slotMinX) > 1) {
       slotMinX = min;
       clearTimeout(relayoutTimer);
@@ -760,14 +763,32 @@
     }
   }
   if (document.fonts) document.fonts.addEventListener('loadingdone', () => labels.clear());
-  let frameTimer = 0, rafId = 0, outOfView = false;
+  // covered: the app found the window fully hidden behind others (no frames, no rebuilds until it shows again).
+  let frameTimer = 0, rafId = 0, outOfView = false, covered = false, staleWhileCovered = false;
   function wakeHive() { if (!frameTimer && !rafId) rafId = requestAnimationFrame(frame); }
   function later(ms) { frameTimer = setTimeout(() => { frameTimer = 0; rafId = requestAnimationFrame(frame); }, ms); }
-  addEventListener('scroll', () => { if (outOfView && frameTimer) { clearTimeout(frameTimer); frameTimer = 0; wakeHive(); } }, { passive: true });
+  // A tall window pins the hive: the Hive page's banner turns compact once you scroll (board.css).
+  const tall = matchMedia('(min-height: 700px)');
+  let scrolledDown = false;
+  addEventListener('scroll', () => {
+    if (outOfView && frameTimer) { clearTimeout(frameTimer); frameTimer = 0; wakeHive(); }
+    const down = scrollY > 12;
+    if (down === scrolledDown) return;
+    scrolledDown = down;
+    const h = $('hero');
+    if (h && tall.matches && shownView === 'home') { h.classList.toggle('mini', down); h.classList.toggle('held', down); }
+  }, { passive: true });
+  tall.addEventListener('change', () => render(false));
   function frame(nowMs) {
+    const t0 = performance.now();
+    drawFrame(nowMs);
+    perf.draw += performance.now() - t0;
+  }
+  function drawFrame(nowMs) {
     rafId = 0;
     const cv = $('hivecv');
-    if (!cv || document.hidden || !map.w) return;
+    if (!cv || document.hidden || covered || !map.w) return;
+    perf.frames++;
     // Scrolled out of sight: no drawing, just a look twice a second (scrolling back wakes it at once).
     const r = cv.getBoundingClientRect();
     outOfView = r.bottom <= 0 || r.top >= innerHeight;
@@ -785,9 +806,9 @@
     // Foraging workers fly over every cell, so they are drawn after all of them.
     for (const [st2, w] of H.away) drawBee(c, st2, w.x, w.y, time, 0.62, w.dir, false, w.pollen);
     drawFlights(c, now, time);
-    // Frame budget: about 30 a second while bees work or fly and the widget has focus, 15 when it does not, 10 calm.
-    const lively = H.cells.some((x) => x.key === 'busy' || x.subs.length) || H.flights.length || H.hover;
-    const fps = !lively ? 10 : document.hasFocus() || H.hover ? 30 : 15;
+    // Frame budget: 30 a second while you use the widget, 8 while bees work or fly and it is not focused, 4 calm.
+    const lively = H.cells.some((x) => x.key === 'busy' || x.subs.length) || H.flights.length;
+    const fps = document.hasFocus() || H.hover ? 30 : lively ? 8 : 4;
     later(1000 / fps);
   }
   document.addEventListener('visibilitychange', () => { if (!document.hidden) wakeHive(); });
@@ -820,7 +841,7 @@
     setTimeout(() => { H.pressed = null; }, 160);
     post('focus:' + cell.pid + '|' + (cell.hint || '') + '|' + (cell.sname || ''));
   });
-  function hero(st) {
+  function hero(st, mode) {
     const hr = new Date().getHours();
     const greet = hr < 5 ? 'The hive never sleeps' : hr < 12 ? 'Good morning' : hr < 17 ? 'Good afternoon' : hr < 22 ? 'Good evening' : 'Good night';
     const parts = [`<b>${st.running.length}</b> session${st.running.length === 1 ? '' : 's'} open`];
@@ -832,8 +853,8 @@
     if (st.agents.length) parts.push(`<b>${st.agents.length}</b> other agent${st.agents.length === 1 ? '' : 's'}`);
     const done = Object.values(hive.cells).filter((c) => !c.sid).length;
     if (done) parts.push(`<b>${done}</b> cell${done === 1 ? '' : 's'} finished`);
-    return `<section class="hero" data-key="hero" id="hero">${hiveLayers(st)}
-      <div class="hello"><h1>${greet}</h1><p>${esc(new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' }))}</p><p>${parts.join(' · ')}</p></div></section>`;
+    return `<section class="hero${mode ? ' ' + mode : ''}" data-key="hero" id="hero">${hiveLayers(st)}
+      <div class="hello"><h1>${greet}</h1><p class="date">${esc(new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' }))}</p><p>${parts.join(' · ')}</p></div></section>`;
   }
   // Flights: a bee moving to its new cell, and now and then a forager crossing the hive.
   function runMoves() {
@@ -908,7 +929,7 @@
         const t = p._asks ? tag('bad', 'asking') : p._busy ? tag('busy', 'working') : p._open ? tag('ready', p._open + ' open') : `<span class="when">${esc(ago(p.lastActive))}</span>`;
         return `<a class="prow" href="${projHref(p)}" data-key="p-${esc(p.name)}">${av(p.name, 'sm')}<div class="row-main"><div class="row-top"><b>${esc(p.name)}</b>${t}</div><div class="meter"><span style="width:${fresh.toFixed(0)}%"></span></div></div></a>`;
       });
-      return hero(st) + `<div class="grid-home"><div class="col">
+      return hero(st, tall.matches && scrolledDown ? 'mini held' : '') + `<div class="grid-home"><div class="col">
           ${st.asks.length ? card('asks', 'bad', 'Needs your answer', st.asks.length, '', rowsOr(st.asks.map((s) => sessionRow(st, s)), '')) : ''}
           ${card('working', 'busy', 'Working', working.length, '', rowsOr(working, 'Nothing is running. The hive is resting.'))}
           ${card('ready', 'ready', 'Ready for you', st.ready.length, '<a class="link" href="#sessions">All sessions</a>', '<div class="hint">Finished their turn and waiting on your reply</div>' + rowsOr(st.ready.map((s) => sessionRow(st, s)), 'No session is waiting on you.'))}
@@ -948,7 +969,7 @@
     },
     queue(st) {
       const p = gateParts(st);
-      const head = `<div class="head"><h1>Orchestration queue</h1><p>Heavy work from every agent (builds, tests, long runs) takes turns here, so nothing piles up on the machine.${app ? ' Click a row to bring that agent\'s window to the front. Cancel, Stop or Release (click twice) takes an entry out for the agent; its agentmon-run ends with exit 4.' : ''}</p></div>`;
+      const head = `<div class="head"><h1>Orchestration queue</h1><p>Builds and tests from every agent, one at a time.</p></div>`;
       if (!p) return head + card('none', '', 'The gate is starting', null, '', '<div class="empty">No queue data yet.</div>');
       const howto = `<div class="rows mono-help">
         <div class="sub"><b>agentmon-run -- &lt;command&gt;</b> · wait for a turn, then run it</div>
@@ -957,10 +978,9 @@
         <div class="sub"><b>--exclusive</b> keeps the machine clear · <b>--lock auto</b> keeps jobs on one repo apart</div></div>`;
       return head + `<div class="grid-home"><div class="col">
           ${card('q-now', p.g.jobs.length ? 'busy' : '', 'Running now', p.g.jobs.length || null, '', p.gauges + p.now)}
-          ${card('q-how', '', 'How agents join', null, '', howto)}
         </div><div class="col">
           ${card('q-next', p.g.waiting.length ? 'warn' : '', 'Up next', p.g.waiting.length || null, '', '<div class="hint">In turn order. Start times come from how long the same command took before.</div>' + p.next)}
-        </div></div>`;
+        </div></div><div class="foot">${card('q-how', '', 'How agents join', null, '', howto)}</div>`;
     },
   };
 
@@ -1162,8 +1182,14 @@
     const [v, ...rest] = (location.hash.slice(1) || 'home').split('/');
     return { v: views[v] ? v : 'home', arg: decodeURIComponent(rest.join('/')) };
   }
-  let renderTimer = 0;
+  let renderTimer = 0, shownHtml = '';
   function render(viaNav) {
+    const t0 = performance.now();
+    renderPage(viaNav);
+    perf.renders++;
+    perf.render += performance.now() - t0;
+  }
+  function renderPage(viaNav) {
     const d = merged();
     if (!d) return;
     const { v, arg } = route();
@@ -1172,8 +1198,11 @@
     annotate(st);
     noteTransitions(st);
     syncHive(st);
-    const html = views[v](st, arg);
+    const html = (tall.matches && v !== 'home' ? hero(st, 'mini') : '') + views[v](st, arg);
     const swap = shownView !== v;
+    // Nothing visible changed (only numbers the page rounds away): keep the page as it is.
+    if (!swap && html === shownHtml) { chrome(st, v); scheduleRerender(); return; }
+    shownHtml = html;
     const apply = () => {
       if (swap) {
         view.innerHTML = '';
@@ -1200,7 +1229,10 @@
       runMoves();
     };
     if (swap && viaNav && document.startViewTransition) document.startViewTransition(apply); else apply();
-    // Re-render when a "just changed" glow or a landing ends.
+    scheduleRerender();
+  }
+  // Re-render when a "just changed" glow or a landing ends.
+  function scheduleRerender() {
     clearTimeout(renderTimer);
     const landing = Math.min(...[...arrive.values()].filter((t) => t > Date.now()), Infinity);
     const at = Math.min(nextExpiry, landing);
@@ -1269,8 +1301,15 @@
 
   // ---------- data in ----------
   // The app pushes both tiers in (agentMonSlow once a minute, agentMonLive on every change); nothing polls.
-  window.agentMonLive = (snapshot) => { live = snapshot; render(false); };
-  window.agentMonSlow = (data) => { slow = data; slowStamp = data.generated; render(false); };
+  const fresh = () => { if (covered) staleWhileCovered = true; else render(false); };
+  window.agentMonLive = (snapshot) => { live = snapshot; fresh(); };
+  window.agentMonSlow = (data) => { slow = data; slowStamp = data.generated; fresh(); };
+  window.agentMonCovered = (c) => {
+    covered = c;
+    if (c) return;
+    if (staleWhileCovered) { staleWhileCovered = false; render(false); }
+    wakeHive();
+  };
   function tick() {
     $('clock').textContent = new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
     if (!slow) return;
@@ -1380,6 +1419,11 @@
   post('ready');
   setInterval(tick, 1000);
   setInterval(() => render(false), 20000);
+  // Once a minute: how much of that minute the hive's frames and the page rebuilds took (perf.txt).
+  setInterval(() => {
+    post(`perf:frames ${perf.frames} draw ${perf.draw.toFixed(0)} ms, renders ${perf.renders} render ${perf.render.toFixed(0)} ms, focus ${document.hasFocus()}, cells ${H.cells.length}`);
+    Object.assign(perf, { frames: 0, draw: 0, renders: 0, render: 0 });
+  }, 60000);
   scheduleForager();
   addEventListener('resize', () => { const d = merged(); if (d) chrome(derive(d), shownView); });
 })();

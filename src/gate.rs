@@ -325,9 +325,17 @@ pub fn outsiders(procs: &[Proc], cfg: &Config, runners: &HashSet<u32>) -> Vec<Ou
 /// An MSBuild node that node reuse kept alive after the build that started it ended. It idles until a new build
 /// (counted on its own) reuses it, so it is not a job.
 fn left_behind_node(p: &Proc, by: &HashMap<u32, &Proc>, cmd: impl FnOnce() -> Option<String>) -> bool {
+    thread_local! {
+        // Whether each MSBuild (pid, parent) is a worker node: its command line is read once, not every second.
+        static NODES: std::cell::RefCell<HashMap<(u32, u32), bool>> = std::cell::RefCell::new(HashMap::new());
+    }
     p.exe == "msbuild.exe"
         && by.get(&p.ppid).is_none_or(|_| started_ms(p.ppid) > started_ms(p.pid))
-        && cmd().is_some_and(|c| c.to_lowercase().contains("/nodemode:"))
+        && NODES.with(|n| {
+            let mut n = n.borrow_mut();
+            n.retain(|(pid, _), _| by.get(pid).is_some_and(|q| q.exe == "msbuild.exe"));
+            *n.entry((p.pid, p.ppid)).or_insert_with(|| cmd().is_some_and(|c| c.to_lowercase().contains("/nodemode:")))
+        })
 }
 
 /// Every process in the tree under `root`, root first.
@@ -483,6 +491,7 @@ pub fn room(cfg: &Config, m: &Machine, cpu: f64, jobs: usize, last_admit: u64, n
 
 /// Whether `me` (first in line) may start: nothing exclusive running; if `me` is exclusive, nothing at all
 /// running; no running ticket sharing one of its locks; and room on the machine.
+#[allow(dead_code)]
 pub fn admissible(me: &Ticket, tickets: &[Ticket], cfg: &Config, m: &Machine, cpu: f64, jobs: usize, last: u64, now: u64) -> bool {
     let running: Vec<&Ticket> = tickets.iter().filter(|t| t.running && t.path != me.path).collect();
     if running.iter().any(|t| t.exclusive) {
@@ -500,12 +509,14 @@ pub fn admissible(me: &Ticket, tickets: &[Ticket], cfg: &Config, m: &Machine, cp
 /// Whether hold `t` covers a command from `owner` run under `session`. Sub-agents run inside their parent's
 /// claude.exe, so the owner alone cannot tell two agents of one session apart: a hold taken with a session name
 /// covers only commands with that same name. A hold without a name covers everything its owner runs.
+#[allow(dead_code)]
 pub fn hold_covers(t: &Ticket, owner: u32, session: &str) -> bool {
     t.kind == "hold" && t.pid == owner && (t.session.is_empty() || t.session == session)
 }
 
 /// The process that owns a command run from `pid`: the nearest Claude Code session above it (so a hold covers
 /// everything that session runs), else the shell that started it.
+#[allow(dead_code)]
 pub fn owner_of(pid: u32, procs: &[Proc]) -> u32 {
     let by: HashMap<u32, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
     let first_parent = by.get(&pid).map(|p| p.ppid).unwrap_or(0);
@@ -816,11 +827,12 @@ mod tests {
     fn an_msbuild_node_left_behind_is_not_a_job() {
         let p = |pid, ppid, exe: &str| Proc { pid, ppid, exe: exe.into() };
         let node = || Some(r#""MSBuild.exe" /noautoresponse /nologo /nodemode:1 /nodeReuse:true /low:false"#.to_string());
-        let procs = [p(4_000_001, 4_000_000, "msbuild.exe"), p(4_000_002, 4_000_000, "cargo.exe")];
+        let procs = [p(4_000_001, 4_000_000, "msbuild.exe"), p(4_000_002, 4_000_000, "msbuild.exe"), p(4_000_003, 4_000_000, "msbuild.exe"), p(4_000_004, 4_000_000, "cargo.exe")];
         let by: HashMap<u32, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
         assert!(left_behind_node(&procs[0], &by, node), "its build ended");
-        assert!(!left_behind_node(&procs[0], &by, || Some("msbuild.exe app.sln".into())), "a build run on its own counts");
-        assert!(!left_behind_node(&procs[0], &by, || None), "unknown command line counts");
-        assert!(!left_behind_node(&procs[1], &by, node), "only MSBuild");
+        assert!(left_behind_node(&procs[0], &by, || panic!("read again")), "read once");
+        assert!(!left_behind_node(&procs[1], &by, || Some("msbuild.exe app.sln".into())), "a build run on its own counts");
+        assert!(!left_behind_node(&procs[2], &by, || None), "unknown command line counts");
+        assert!(!left_behind_node(&procs[3], &by, node), "only MSBuild");
     }
 }

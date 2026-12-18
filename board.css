@@ -11,7 +11,7 @@
   --font-mono: 'JetBrains Mono', ui-monospace, 'Cascadia Mono', Consolas, monospace;
   --r-lg: 22px; --r-md: 14px;
   --ease: cubic-bezier(0.22, 1, 0.36, 1); --spring: cubic-bezier(0.34, 1.4, 0.64, 1);
-  --bar-h: 58px; --rail-w: 78px;
+  --bar-h: 58px; --rail-w: 78px; --hero-h: 230px; --mini-h: 104px;
   --hex: polygon(25% 3%, 75% 3%, 100% 50%, 75% 97%, 25% 97%, 0% 50%);
   --hexv: polygon(50% 0%, 96% 25%, 96% 75%, 50% 100%, 4% 75%, 4% 25%);
 }
@@ -102,7 +102,7 @@ svg.ic { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-wid
 
 /* Hero: the hive, one canvas (board.js draws it with its own frame budget). Each open session owns a cell: a working
    cell is under construction, an idle one is finished and capped; every cell and bee runs on its own traits. */
-.hero { position: relative; height: 230px; border-radius: 28px; overflow: hidden; isolation: isolate; box-shadow: var(--shadow); border: 1px solid var(--line);
+.hero { position: relative; height: var(--hero-h); border-radius: 28px; overflow: hidden; isolation: isolate; box-shadow: var(--shadow); border: 1px solid var(--line);
   background: radial-gradient(90% 140% at 100% 0%, var(--hero-b), transparent 70%), linear-gradient(120deg, var(--hero-a), color-mix(in oklab, var(--hero-a) 60%, var(--hero-b))); }
 .hivecv { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 .mini-bee .wing { fill: rgba(255, 255, 255, 0.78); stroke: rgba(60, 40, 0, 0.35); stroke-width: 0.8; transform-box: fill-box; transform-origin: bottom center; animation: flap ease-in-out infinite alternate; }
@@ -113,6 +113,19 @@ svg.ic { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-wid
 .hello h1 { font: 750 clamp(28px, 3.4vw, 40px)/1.05 var(--font-display); letter-spacing: -0.03em; }
 .hello p { margin: 6px 0 0; color: var(--fg-2); font-size: 14.5px; }
 .hello p b { color: var(--fg); }
+
+/* A tall window keeps the hive pinned under the top bar: compact once you scroll, and on top of every other page.
+   A held strip keeps the full banner's space so the page below does not jump. */
+@media (min-height: 700px) {
+  .hero { position: sticky; top: var(--bar-h); z-index: 20; }
+  .hero.mini { height: var(--mini-h); }
+  .hero.held { margin-bottom: calc(var(--hero-h) - var(--mini-h)); }
+  .hero.mini .hello { top: 12px; left: 18px; max-width: 58%; }
+  .hero.mini .hello h1 { font-size: 20px; }
+  .hero.mini .hello .date { display: none; }
+  .hero.mini .hello p { font-size: 12.5px; margin-top: 4px; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+  .detail { top: calc(var(--bar-h) + var(--mini-h) + 12px); max-height: calc(100vh - var(--bar-h) - var(--mini-h) - 30px); }
+}
 
 /* Page head */
 .head { margin: 20px 0 6px; }
@@ -136,6 +149,7 @@ svg.ic { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-wid
 .empty { color: var(--fg-3); font-size: 13.5px; padding: 8px 2px; }
 
 /* Layouts */
+.foot { margin-top: 18px; }
 .grid-home { display: grid; gap: 18px; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); align-items: start; margin-top: 18px; }
 .col { display: grid; gap: 18px; align-content: start; min-width: 0; }
 .split { display: grid; gap: 22px; grid-template-columns: minmax(0, 1.2fr) minmax(380px, 1fr); align-items: start; margin-top: 18px; }
@@ -190,7 +204,6 @@ a.row:hover { background: var(--surface-3); transform: translateX(2px); }
 .eta { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
 .eta .meter { flex: 0 0 34%; margin-top: 0; height: 6px; }
 .eta > span { font-size: 12px; color: var(--fg-2); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.eta.on .meter span { transition: width 1s linear; }
 /* Stuck: a red edge on the row, a reason line; in the hive a reddened wall and a slow, drooping bee */
 .said.stuckline .who { color: var(--warn); }
 .said.stuckline.bad { color: var(--bad); }
@@ -226,7 +239,8 @@ a.row:hover { background: var(--surface-3); transform: translateX(2px); }
 .prow:hover { background: var(--surface-2); }
 .prow b { font-size: 14px; font-weight: 650; }
 .meter { height: 5px; border-radius: 99px; background: var(--surface-3); margin-top: 7px; overflow: hidden; }
-.meter span { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, var(--honey), var(--honey-2)); transition: width 0.8s var(--ease); }
+/* Bars step with each update: a sliding width re-lays out the whole page on every screen refresh. */
+.meter span { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, var(--honey), var(--honey-2)); }
 
 /* Project picker */
 .pick { text-align: left; width: 100%; display: flex; gap: 12px; align-items: flex-start; cursor: pointer; }
@@ -325,7 +339,7 @@ html.app .topbar { user-select: none; background: color-mix(in oklab, var(--bg) 
 
 /* Compact: a narrow widget window or a small browser window. The rail becomes a tab bar along the bottom. */
 @media (max-width: 820px) {
-  :root { --bar-h: 46px; }
+  :root { --bar-h: 46px; --hero-h: 158px; --mini-h: 92px; }
   .rail { top: auto; left: 8px; right: 8px; bottom: 8px; width: auto; height: 60px; flex-direction: row; justify-content: center; padding: 0 8px; border-radius: 20px; }
   .brand { display: none; }
   .nav { flex-direction: row; gap: 2px; }
@@ -336,12 +350,16 @@ html.app .topbar { user-select: none; background: color-mix(in oklab, var(--bg) 
   .clock { font-size: 12.5px; }
   .chip { height: 28px; font-size: 11.5px; padding: 0 10px 0 9px; }
   .frame { margin-left: 0; padding: calc(var(--bar-h) + 10px) 12px 84px; }
-  .hero { height: 158px; border-radius: 20px; }
+  .hero { border-radius: 20px; }
   .hello { left: 16px; top: 14px; max-width: 50%; }
   .hello h1 { font-size: 22px; }
   .hello p { font-size: 12.5px; margin-top: 3px; }
+  .hero.mini .hello { top: 9px; left: 14px; }
+  .hero.mini .hello h1 { font-size: 17px; }
+  .hero.mini .hello p { font-size: 11.5px; margin-top: 2px; }
   .grid-home, .split { grid-template-columns: 1fr; gap: 14px; margin-top: 14px; }
   .col { gap: 14px; }
+  .foot { margin-top: 14px; }
   .cards { grid-template-columns: 1fr; gap: 14px; margin-top: 14px; }
   .picks { grid-template-columns: 1fr; }
   .card { padding: 12px 13px 14px; border-radius: 18px; }

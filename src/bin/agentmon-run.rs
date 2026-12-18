@@ -169,6 +169,7 @@ fn wait_turn(ticket: &mut Ticket, opts: &Opts) -> Result<(), u8> {
                 gate::write_ticket(ticket);
                 let _ = std::fs::write(gate::last_admit_file(), now.to_string());
                 let _ = std::fs::remove_file(&lock_path);
+                gate::log(&format!("started {} ({} \"{}\") after {} s in line", gate::ticket_id(ticket), ticket.kind, ticket.session, now.saturating_sub(ticket.created) / 1000));
                 if began.elapsed() > Duration::from_secs(2) {
                     eprintln!("agentmon-run: slot free after {} s", began.elapsed().as_secs());
                 }
@@ -271,7 +272,8 @@ fn main() -> ExitCode {
             let mine: Vec<&Ticket> = tickets.iter().filter(|t| if named { gate::hold_covers(t, owner, &o.session) } else { t.kind == "hold" && t.pid == owner }).collect();
             for t in &mine {
                 let _ = std::fs::remove_file(&t.path);
-                gate::log(&format!("removed {}: released by its agent", gate::ticket_id(t)));
+                let held = if t.running { format!(" after {} s held", gate::now_ms().saturating_sub(t.started) / 1000) } else { String::new() };
+                gate::log(&format!("removed {}: released by its agent{held}", gate::ticket_id(t)));
             }
             eprintln!("agentmon-run: {}", if mine.is_empty() { "no slot held by this session" } else { "slot released" });
             return ExitCode::SUCCESS;
@@ -362,6 +364,7 @@ fn main() -> ExitCode {
     }
     if let Some(t) = ticket {
         let _ = std::fs::remove_file(&t.path);
+        gate::log(&format!("finished {}: exit {code} after {} s", gate::ticket_id(&t), gate::now_ms().saturating_sub(t.started) / 1000));
     }
     ExitCode::from(code)
 }
