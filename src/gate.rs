@@ -7,6 +7,8 @@
 //!   on the widget's next start. Games are never paused.
 //! - One heavy job at a time by default; gate.json "maxSlots" sets another number, or "auto" to scale with the
 //!   machine (about one per 8 cores and 16 GB, 1 to 4).
+//! - Game mode: while the user plays a game (a program in a game library folder, or one on gate.json "play"),
+//!   every running job drops to Idle priority, and gets its own priority back when the game ends.
 //!
 //! Everything lives in %LOCALAPPDATA%\agentMon: queue\*.json (tickets), queue\*.canceled (the user canceled that
 //! ticket from the widget), gate.json (settings, optional), gate-paused.json (what the widget paused), gate.log
@@ -23,8 +25,9 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
-    GetExitCodeProcess, GetSystemTimes, OpenProcess, OpenThread, ResumeThread, SuspendThread, TerminateProcess,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, THREAD_SUSPEND_RESUME,
+    GetExitCodeProcess, GetPriorityClass, GetSystemTimes, OpenProcess, OpenThread, QueryFullProcessImageNameW, ResumeThread, SetPriorityClass,
+    SuspendThread, TerminateProcess, IDLE_PRIORITY_CLASS, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
+    PROCESS_TERMINATE, THREAD_SUSPEND_RESUME,
 };
 
 use crate::live::{started_ms, Proc};
@@ -50,6 +53,9 @@ pub struct Config {
     /// Seconds between two admissions, so the load of the last one shows before the next starts.
     pub ramp_secs: u64,
     pub pause_outsiders: bool,
+    /// Games the user plays that are not in a game library folder (see `game_path`): an exe name, or a full exe
+    /// path when the same exe also runs from other folders for tests.
+    pub play: Vec<String>,
 }
 
 impl Config {
@@ -69,7 +75,48 @@ impl Config {
             max_slots: if v["maxSlots"] == "auto" { None } else { Some(v["maxSlots"].as_u64().unwrap_or(1).max(1) as usize) },
             ramp_secs: v["rampSecs"].as_u64().unwrap_or(30),
             pause_outsiders: v["pauseOutsiders"].as_bool().unwrap_or(true),
+            play: list("play", &[]),
         }
+    }
+}
+
+/// A program running from a game library folder is a game being played (launchers and tools there are not).
+pub fn game_path(path: &str) -> bool {
+    const LIBRARIES: &[&str] = &["\\steamapps\\common\\", "\\epic games\\", "\\epicgames\\", "\\xboxgames\\", "\\gog games\\", "\\gog galaxy\\games\\",
+        "\\riot games\\", "\\ea games\\", "\\ubisoft game launcher\\games\\"];
+    const NOT_GAMES: &[&str] = &["\\epic games\\launcher\\", "\\epic games\\epic online services\\", "\\epic games\\directxredist\\", "\\epic games\\ue_",
+        "\\steamapps\\common\\steamworks shared\\", "\\steamapps\\common\\steam controller configs\\", "\\riot games\\riot client\\"];
+    let p = path.to_lowercase().replace('/', "\\");
+    LIBRARIES.iter().any(|d| p.contains(d)) && !NOT_GAMES.iter().any(|d| p.contains(d))
+}
+
+fn image_path(pid: u32) -> Option<String> {
+    // SAFETY: a query-only handle we close; the buffer outlives the call and its size is passed in.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 1024];
+        let mut n = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut n) != 0;
+        CloseHandle(h);
+        ok.then(|| String::from_utf16_lossy(&buf[..n as usize]))
+    }
+}
+
+/// Set a process's priority class; returns the one it had (0 when it could not be read or set).
+fn set_priority(pid: u32, class: u32) -> u32 {
+    // SAFETY: a handle we close; both calls only take that handle.
+    unsafe {
+        let h = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return 0;
+        }
+        let was = GetPriorityClass(h);
+        let ok = was != 0 && (was == class || SetPriorityClass(h, class) != 0);
+        CloseHandle(h);
+        if ok { was } else { 0 }
     }
 }
 
@@ -548,21 +595,85 @@ pub struct Keeper {
     paused: HashMap<u32, (Vec<u32>, u64)>,
     /// Builds resumed once are never paused again (no flip-flopping a build in and out).
     released: HashSet<u32>,
+    /// Which processes are games (by pid and exe, looked up once each).
+    games_seen: HashMap<(u32, String), bool>,
+    /// Jobs lowered to Idle while a game runs: pid -> the priority class it had.
+    lowered: HashMap<u32, u32>,
 }
 
 impl Keeper {
     pub fn new() -> Self {
         resume_leftovers();
-        Keeper { cfg: Config::load(), cfg_read: now_ms(), cpu: CpuMeter::default(), paused: HashMap::new(), released: HashSet::new() }
+        Keeper { cfg: Config::load(), cfg_read: now_ms(), cpu: CpuMeter::default(), paused: HashMap::new(), released: HashSet::new(),
+            games_seen: HashMap::new(), lowered: HashMap::new() }
     }
 
-    /// Resume everything this keeper paused (the widget is closing).
+    /// Resume everything this keeper paused and give lowered jobs their priority back (the widget is closing).
     pub fn release_all(&mut self) {
         for (pids, _) in self.paused.values() {
             set_suspended(pids, false);
         }
         self.paused.clear();
         let _ = std::fs::remove_file(paused_file());
+        self.restore_priorities();
+    }
+
+    fn restore_priorities(&mut self) {
+        for (&pid, &class) in &self.lowered {
+            if class != 0 {
+                set_priority(pid, class);
+            }
+        }
+        self.lowered.clear();
+    }
+
+    /// The game the user is playing, if any.
+    fn playing(&mut self, procs: &[Proc]) -> Option<String> {
+        let alive: HashSet<(u32, &str)> = procs.iter().map(|p| (p.pid, p.exe.as_str())).collect();
+        self.games_seen.retain(|(pid, exe), _| alive.contains(&(*pid, exe.as_str())));
+        let (paths, names): (Vec<String>, Vec<String>) = self.cfg.play.iter().map(|s| s.replace('/', "\\")).partition(|s| s.contains('\\'));
+        let mut found = None;
+        for p in procs {
+            let key = (p.pid, p.exe.clone());
+            let game = *self.games_seen.entry(key).or_insert_with(|| {
+                matches(&p.exe, &names)
+                    || image_path(p.pid).is_some_and(|x| game_path(&x) || paths.contains(&x.to_lowercase().replace('/', "\\")))
+            });
+            if game && found.is_none() {
+                found = Some(p.exe.trim_end_matches(".exe").to_string());
+            }
+        }
+        found
+    }
+
+    /// While a game runs, every job the gate let run (and every outside build left running) drops to Idle;
+    /// after the game, each gets back the priority it had.
+    fn game_mode(&mut self, procs: &[Proc], tickets: &[Ticket], outs: &[Outsider]) -> Option<String> {
+        let alive: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
+        self.lowered.retain(|pid, _| alive.contains(pid));
+        let Some(game) = self.playing(procs) else {
+            if !self.lowered.is_empty() {
+                log("game ended: jobs back to their own priority");
+                self.restore_priorities();
+            }
+            return None;
+        };
+        let roots = tickets.iter().filter(|t| t.running).map(|t| t.pid).chain(outs.iter().filter(|o| !o.game).map(|o| o.pid));
+        let mut pids: Vec<u32> = Vec::new();
+        for r in roots {
+            pids.push(r);
+            pids.extend(descendants(r, procs));
+        }
+        let first = self.lowered.is_empty() && !pids.is_empty();
+        for pid in pids {
+            if !self.lowered.contains_key(&pid) {
+                self.lowered.insert(pid, set_priority(pid, IDLE_PRIORITY_CLASS));
+            }
+        }
+        if first {
+            log(&format!("{game} is running: jobs drop to Idle priority"));
+        }
+        Some(game)
     }
 
     /// The user stopped a build started outside the gate: a build tool's whole tree, never a game.
@@ -667,6 +778,8 @@ impl Keeper {
             }
         }
 
+        let gaming = self.game_mode(procs, &tickets, &outs);
+
         let jobs: Vec<Value> = tickets
             .iter()
             .filter(|t| t.running)
@@ -686,7 +799,7 @@ impl Keeper {
             // Rounded so the page only redraws when something worth seeing moved.
             "cpu": (load / 5.0).round() * 5.0, "freeGb": (m.free_gb * 2.0).round() / 2.0, "totalGb": m.total_gb.round(),
             "cores": m.cores, "slots": cap, "maxCpu": self.cfg.max_cpu, "minFreeGb": self.cfg.min_free_gb,
-            "pausing": self.cfg.pause_outsiders, "jobs": jobs, "waiting": waiting,
+            "pausing": self.cfg.pause_outsiders, "jobs": jobs, "waiting": waiting, "gaming": gaming,
         })
     }
 }
@@ -696,7 +809,18 @@ mod tests {
     use super::*;
 
     fn cfg() -> Config {
-        Config { builds: vec!["cargo.exe".into()], games: vec!["skate3rust*".into()], max_cpu: 70.0, min_free_gb: 6.0, max_slots: Some(2), ramp_secs: 30, pause_outsiders: true }
+        Config { builds: vec!["cargo.exe".into()], games: vec!["skate3rust*".into()], max_cpu: 70.0, min_free_gb: 6.0, max_slots: Some(2), ramp_secs: 30, pause_outsiders: true, play: vec![] }
+    }
+
+    #[test]
+    fn games_are_found_by_their_library_folder() {
+        assert!(game_path(r"K:\SteamLibrary\steamapps\common\rocketleague\Binaries\Win64\RocketLeague.exe"));
+        assert!(game_path(r"I:\EpicGames/Satisfactory/FactoryGameEGS.exe"));
+        assert!(game_path(r"C:\XboxGames\Forza\Content\forza.exe"));
+        assert!(!game_path(r"C:\Program Files (x86)\Epic Games\Launcher\Portal\Binaries\Win64\EpicGamesLauncher.exe"));
+        assert!(!game_path(r"D:\Epic Games\UE_5.4\Engine\Binaries\Win64\UnrealEditor.exe"));
+        assert!(!game_path(r"C:\Program Files (x86)\Steam\steam.exe"));
+        assert!(!game_path(r"K:\VS-Code Output\agentMon\main\release\agentmon.exe"));
     }
 
     #[test]

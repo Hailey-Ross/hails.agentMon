@@ -86,6 +86,14 @@ Builds started any other way still count. While the widget runs, a build tool st
 machine is full (cargo, rustc, MSBuild, CMake, Ninja, cl, link) is paused until a slot frees up, and resumed after 20
 minutes at most, when the widget closes, or on its next start. Games are never paused.
 
+**Game mode.** While you play a game, every job the gate let run (and every build started outside it that is still
+running) drops to Low priority, along with everything it starts, so the game keeps the machine. When the game
+closes, each job gets back the priority it had. A game is any program running from a game library folder: Steam's
+`steamapps\common`, Epic Games, Xbox, GOG, Riot, EA and Ubisoft. Their launchers, Steam itself and Unreal Engine
+do not count. Add other games to `"play"` in `gate.json` (below): an exe name, or a full exe path when the same exe
+also runs from other folders that are not you playing. The Queue page shows a **game mode** tag while it is on, and
+`gate.log` records when it starts and ends. It needs the widget running.
+
 ![The orchestration queue with Stop and Cancel buttons](docs/queue.png)
 
 You can take anything out of the queue yourself, so agents don't have to: on the Queue page (or the Orchestration
@@ -99,12 +107,13 @@ agent never gets exit 4 by mistake.
 Exit codes: the command's own; 2 bad arguments; 3 gave up (`--wait-max`); 4 canceled from the widget.
 `%LOCALAPPDATA%\agentMon\gate.log` records when each entry starts (and how long it waited), when it finishes (exit
 code and run time), every entry that leaves the queue another way and why (released, canceled by you, or put back),
-and which program wrote the line.
+when game mode starts and ends, and which program wrote the line.
 
 Settings (optional) go in `%LOCALAPPDATA%\agentMon\gate.json`, for example
-`{ "maxSlots": 1, "maxCpu": 70, "minFreeGb": 6, "pauseOutsiders": true, "games": ["mygame*"] }`. `"maxSlots": "auto"`
-lets several jobs run at once on a big machine (about one per 8 cores and 16 GB, 1 to 4, while CPU load is under
-`maxCpu` and `minFreeGb` is free).
+`{ "maxSlots": 1, "maxCpu": 70, "minFreeGb": 6, "pauseOutsiders": true, "games": ["mygame*"], "play": ["mygame.exe", "D:\\Games\\Port\\port.exe"] }`.
+`"maxSlots": "auto"` lets several jobs run at once on a big machine (about one per 8 cores and 16 GB, 1 to 4, while
+CPU load is under `maxCpu` and `minFreeGb` is free). `"games"` are heavy apps that agents run (a game build under
+test): they take a slot like a build and are never paused. `"play"` are games you play, for game mode.
 
 ## Install
 
