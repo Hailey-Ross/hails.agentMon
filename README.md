@@ -7,7 +7,7 @@ bee helping out. It also keeps heavy builds from piling up on the machine (the b
 <img src="docs/widget.png" alt="agentMon: the hive, working sessions and the orchestration queue" width="400">
 
 All native Rust and lean: the data is read natively and pushed into a small WebView2 page; the hive is one canvas
-drawn only as often as the motion needs (30 frames a second while you use it, 8 while bees work, 4 when calm, none
+drawn only as often as the motion needs (30 frames a second while you use it or bees work, 15 when calm, none
 when it is minimized, covered by other windows or scrolled out of view). With sessions working and the widget
 focused it uses about 10 to 13% of one CPU core.
 

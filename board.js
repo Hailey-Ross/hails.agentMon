@@ -491,14 +491,14 @@
     return 'M' + pts.map(([a, b]) => a.toFixed(1) + ' ' + b.toFixed(1)).join('L') + 'Z';
   }
   // ---------- the hive, drawn on one canvas ----------
-  // Lean: one canvas and frames only as often as the motion needs (about 30 a second while bees work, fewer when
-  // the hive is calm or the widget is not focused, none while hidden); the comb and the finished cells are drawn
+  // Lean: one canvas and frames only as often as the motion needs (30 a second while bees work, 15 when the hive
+  // is calm, none while hidden or covered); the comb and the finished cells are drawn
   // once to an offscreen image and reused. Everything moves from its own traits and a mix of waves, so no two
   // cells or bees move in step and nothing visibly repeats.
   const map = { s: 1, ox: 0, oy: 0, w: 0, h: 0, dpr: 1 };
   let relayoutTimer = 0;
   const perf = { frames: 0, draw: 0, renders: 0, render: 0 };
-  const H = { cells: [], capped: [], hover: null, pressed: null, flights: [], bgKey: '', bg: null, colors: null, levels: new Map(), hoverT: new Map(), frozen: new Map() };
+  const H = { cells: [], capped: [], hover: null, pressed: null, flights: [], bgKey: '', bg: null, colors: null, levels: new Map(), hoverT: new Map(), frozen: new Map(), grads: new Map() };
   const heroObserver = window.ResizeObserver ? new ResizeObserver(() => layoutHive()) : null;
   let observedHero = null;
   function cssColors() {
@@ -560,6 +560,19 @@
     for (let i = 0; i < 6; i++) { const a = Math.PI / 3 * i; const px = x + r * Math.cos(a), py = y + r * Math.sin(a); if (i) c.lineTo(px, py); else c.moveTo(px, py); }
     c.closePath();
   }
+  // The stretch of a hexagon's outline from a to b (distances along it, 0..6r), as a plain path: a dash pattern on a
+  // stroke is cut into pieces on the CPU every frame.
+  function hexArc(c, r, a, b) {
+    c.beginPath();
+    const first = Math.floor(a / r);
+    for (let i = first; i < 6 && i * r < b; i++) {
+      const p = Math.PI / 3 * i, q = Math.PI / 3 * (i + 1);
+      const u0 = Math.max(0, a / r - i), u1 = Math.min(1, b / r - i);
+      const x0 = Math.cos(p), y0 = Math.sin(p), dx = Math.cos(q) - x0, dy = Math.sin(q) - y0;
+      if (i === first) c.moveTo(r * (x0 + dx * u0), r * (y0 + dy * u0));
+      c.lineTo(r * (x0 + dx * u1), r * (y0 + dy * u1));
+    }
+  }
   function honeyGradient(c, top, bottom) {
     const g = c.createLinearGradient(0, top, 0, bottom);
     g.addColorStop(0, '#ffd36b'); g.addColorStop(0.35, '#f4b334'); g.addColorStop(1, '#e09a12');
@@ -590,22 +603,36 @@
     }
     H.bg = off;
   }
-  // One bee from its traits, facing `dir` (1 right, -1 left).
-  function drawBee(c, t, x, y, time, size, dir, droop, pollen) {
-    const ink = '#2b1a00';
-    c.save();
-    c.translate(x, y);
-    c.scale(dir * t.scale * size, t.scale * size);
-    c.rotate((t.tilt * Math.PI / 180) * 0.5 + (droop ? 0.35 : 0));
-    const rx = 9 * t.plump, ry = 6, w = t.wing;
-    // Wings beat smoothly at the bee's own two rates.
-    const flapA = 0.62 + 0.38 * Math.sin(time * Math.PI / (droop ? 0.6 : t.flapA));
-    const flapB = 0.62 + 0.38 * Math.sin(time * Math.PI / (droop ? 0.6 : t.flapB) + 1.3);
-    c.fillStyle = 'rgba(255,255,255,0.78)'; c.strokeStyle = 'rgba(60,40,0,0.35)'; c.lineWidth = 0.8;
-    for (const [cx, a, fl] of [[-2, -8 + t.wingTilt, flapA], [3, 10 + t.wingTilt, flapB]]) {
-      c.save(); c.translate(cx, -1); c.rotate(a * Math.PI / 180); c.scale(1, fl);
-      c.beginPath(); c.ellipse(0, -5 * w, 4 * w, 6 * w, 0, 0, Math.PI * 2); c.fill(); c.stroke(); c.restore();
-    }
+  // Small images drawn once and stamped every frame: vector paths and clips redrawn 30 times a second cost far more
+  // than the motion needs. `k` is the pixel scale they are drawn at (rounded up, so they stay sharp).
+  const sprites = new Map();
+  function sprite(key, k, w, h, ox, oy, paint) {
+    k = Math.ceil(k * 4) / 4;
+    const id = key + '|' + k;
+    let s = sprites.get(id);
+    if (s) return s;
+    if (sprites.size > 400) sprites.clear();
+    const cv = document.createElement('canvas');
+    cv.width = Math.max(1, Math.ceil(w * k)); cv.height = Math.max(1, Math.ceil(h * k));
+    const c = cv.getContext('2d');
+    c.scale(k, k); c.translate(ox, oy); paint(c);
+    s = { cv, x: -ox, y: -oy, w, h };
+    sprites.set(id, s);
+    return s;
+  }
+  // Transforms as plain [a, b, c, d, e, f] arrays, set with one setTransform per draw: the canvas records every
+  // save / restore / translate / scale / rotate and replays it on the GPU side, which cost more than the drawing.
+  const mT = (m, x, y) => [m[0], m[1], m[2], m[3], m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
+  const mS = (m, sx, sy) => [m[0] * sx, m[1] * sx, m[2] * sy, m[3] * sy, m[4], m[5]];
+  const mR = (m, a) => {
+    const cs = Math.cos(a), sn = Math.sin(a);
+    return [m[0] * cs + m[2] * sn, m[1] * cs + m[3] * sn, m[2] * cs - m[0] * sn, m[3] * cs - m[1] * sn, m[4], m[5]];
+  };
+  const put = (c, m) => c.setTransform(m[0], m[1], m[2], m[3], m[4], m[5]);
+  const stamp = (c, m, s) => { put(c, m); c.drawImage(s.cv, s.x, s.y, s.w, s.h); };
+  const pxScale = (m) => Math.hypot(m[0], m[1]);
+  function beeBody(c, t) {
+    const ink = '#2b1a00', rx = 9 * t.plump, ry = 6;
     c.beginPath(); c.ellipse(0, 1, rx, ry, 0, 0, Math.PI * 2);
     c.fillStyle = t.body; c.fill();
     c.save(); c.clip();
@@ -618,14 +645,30 @@
     c.beginPath(); c.moveTo(rx + t.head * 0.4, -t.head * 0.8); c.quadraticCurveTo(rx + t.head * 0.4 + 2, -t.head * 0.8 - 4, rx + t.head * 0.4 + 4 + t.antenna * 0.4, -t.head * 0.8 - 4.5 + t.antenna * 0.3);
     c.lineWidth = 1; c.lineCap = 'round'; c.stroke();
     c.beginPath(); c.moveTo(-rx, 1); c.lineTo(-rx - 3, 1.6); c.lineWidth = 1.4; c.stroke();
+  }
+  // One bee from its traits, facing `dir` (1 right, -1 left).
+  function drawBee(c, m, t, x, y, time, size, dir, droop, pollen) {
+    const b = mR(mS(mT(m, x, y), dir * t.scale * size, t.scale * size), (t.tilt * Math.PI / 180) * 0.5 + (droop ? 0.35 : 0));
+    const k = pxScale(b), w = t.wing;
+    // Wings beat smoothly at the bee's own two rates.
+    const flapA = 0.62 + 0.38 * Math.sin(time * Math.PI / (droop ? 0.6 : t.flapA));
+    const flapB = 0.62 + 0.38 * Math.sin(time * Math.PI / (droop ? 0.6 : t.flapB) + 1.3);
+    const wing = sprite('w' + w.toFixed(3), k, 8 * w + 2, 12 * w + 2, 4 * w + 1, 11 * w + 1, (g) => {
+      g.fillStyle = 'rgba(255,255,255,0.78)'; g.strokeStyle = 'rgba(60,40,0,0.35)'; g.lineWidth = 0.8;
+      g.beginPath(); g.ellipse(0, -5 * w, 4 * w, 6 * w, 0, 0, Math.PI * 2); g.fill(); g.stroke();
+    });
+    for (const [cx, a, fl] of [[-2, -8 + t.wingTilt, flapA], [3, 10 + t.wingTilt, flapB]]) {
+      stamp(c, mS(mR(mT(b, cx, -1), a * Math.PI / 180), 1, fl), wing);
+    }
+    const rx = 9 * t.plump, ry = 6, top = t.head * 0.8 + 6;
+    stamp(c, b, sprite('b' + t.seed, k, rx * 2 + t.head * 1.6 + 12, top + ry + 3, rx + 4, top, (g) => beeBody(g, t)));
     // Pollen baskets on the hind legs.
     if (pollen > 0.02) {
-      c.fillStyle = '#f39a0b'; c.lineWidth = 0.8;
+      c.fillStyle = '#f39a0b'; c.strokeStyle = '#2b1a00'; c.lineWidth = 0.8;
       for (const px of [-2.6, 1.8]) {
         c.beginPath(); c.arc(px, ry + 1.2, 2.6 * pollen, 0, Math.PI * 2); c.fill(); c.stroke();
       }
     }
-    c.restore();
   }
   // A worker bee (sub-agent) helps its session's bee: it rests in the cell, flies out to forage and comes back
   // carrying pollen, each on its own rhythm. Returns a point in cell space at home, in hive space while away.
@@ -667,7 +710,24 @@
     const vx = 11 * t.fx1 * Math.cos(time * t.fx1 + ph) + 5 * t.fx2 * Math.cos(time * t.fx2 + ph * 2.1);
     return [x, y, vx >= 0 ? 1 : -1];
   }
-  function drawCell(c, cell, now, time) {
+  // The part of a polygon inside the hexagon of radius r (a convex clip done here, so the canvas needs no clip).
+  const HEX = [0, 1, 2, 3, 4, 5].map((i) => [Math.cos(Math.PI / 3 * i), Math.sin(Math.PI / 3 * i)]);
+  function inHex(pts, r) {
+    for (let i = 0; i < 6; i++) {
+      const [ax, ay] = HEX[i], [bx, by] = HEX[(i + 1) % 6];
+      const side = (p) => (bx - ax) * r * (p[1] - ay * r) - (by - ay) * r * (p[0] - ax * r);
+      const inner = side([0, 0]) > 0, out = [];
+      for (let j = 0; j < pts.length; j++) {
+        const p = pts[j], q = pts[(j + 1) % pts.length], sp = side(p), sq = side(q);
+        if ((sp > 0) === inner) out.push(p);
+        if ((sp > 0) !== (sq > 0)) { const u = sp / (sp - sq); out.push([p[0] + (q[0] - p[0]) * u, p[1] + (q[1] - p[1]) * u]); }
+      }
+      pts = out;
+      if (!pts.length) break;
+    }
+    return pts;
+  }
+  function drawCell(c, m, cell, now, time) {
     const t = cell.t, col = H.colors, ph = (t.seed % 997) / 158.7;
     // A stuck cell holds still: its clock stops where it got stuck.
     if (cell.stuck) { if (!H.frozen.has(cell.id)) H.frozen.set(cell.id, time); } else H.frozen.delete(cell.id);
@@ -679,58 +739,67 @@
     let lv = H.levels.get(cell.id);
     lv = lv == null ? cell.target : lv + (cell.target - lv) * 0.035;
     H.levels.set(cell.id, lv);
-    c.save();
-    c.translate(cell.x, cell.y - 4 * hv);
     let sc = 1 + 0.07 * hv - (H.pressed === cell.k ? 0.07 : 0);
     const since = 4200 - (cell.justUntil - now);
     if (cell.justUntil > now && since < 900) sc *= 1 + 0.1 * Math.sin(since / 900 * Math.PI);
-    if (cell.key === 'asks') c.rotate(0.09 * Math.sin(time * 9) * Math.pow(Math.max(0, Math.sin(time * t.wobble * 0.7 + ph)), 12));
-    c.scale(sc, sc);
+    let cm = mT(m, cell.x, cell.y - 4 * hv);
+    if (cell.key === 'asks') cm = mR(cm, 0.09 * Math.sin(time * 9) * Math.pow(Math.max(0, Math.sin(time * t.wobble * 0.7 + ph)), 12));
+    cm = mS(cm, sc, sc);
+    put(c, cm);
     // The honey reaches the comb's own wall (drawn at R - 3 in the background), so no gap shows at the edge,
     // also where the wall under construction has gaps.
     const r = R - 4, rIn = R - 3, h = rIn * Math.sqrt(3) / 2;
     // Liquid honey inside the hexagon: its level is the session's progress; it sloshes and its surface waves.
-    c.save();
-    hexCtx(c, 0, 0, rIn); c.clip();
     const calm = cell.key !== 'busy';
     const ang = (calm ? 0.025 : 0.075) * (0.7 * Math.sin(tt * t.slosh1 + ph) + 0.3 * Math.sin(tt * t.slosh2 + ph * 1.7));
     const surf = h - lv * 2 * h, amp = calm ? 0.7 : 1.5, dir = t.waveBack ? -1 : 1;
-    c.beginPath(); c.moveTo(-r - 8, R + 8);
+    const wave = [[-r - 8, R + 8]];
     for (let x = -r - 8; x <= r + 8; x += 3) {
-      c.lineTo(x, surf + Math.tan(ang) * x + amp * Math.sin(x * 0.21 + tt * t.waveSpeed * dir + ph) + amp * 0.4 * Math.sin(x * 0.53 - tt * 1.3 + ph * 2));
+      wave.push([x, surf + Math.tan(ang) * x + amp * Math.sin(x * 0.21 + tt * t.waveSpeed * dir + ph) + amp * 0.4 * Math.sin(x * 0.53 - tt * 1.3 + ph * 2)]);
     }
-    c.lineTo(r + 8, R + 8); c.closePath();
-    c.fillStyle = honeyGradient(c, surf - 4, h);
-    c.globalAlpha = cell.stuck ? 0.55 : 0.92; c.fill(); c.globalAlpha = 1;
-    c.restore();
+    wave.push([r + 8, R + 8]);
+    const honey = inHex(wave, rIn);
+    if (honey.length > 2) {
+      c.beginPath(); c.moveTo(honey[0][0], honey[0][1]);
+      for (let i = 1; i < honey.length; i++) c.lineTo(honey[i][0], honey[i][1]);
+      c.closePath();
+      // One gradient per surface height (to half a pixel), not a new one per cell per frame.
+      const gk = Math.round(surf * 2);
+      let g = H.grads.get(gk);
+      if (!g) { if (H.grads.size > 200) H.grads.clear(); g = honeyGradient(c, gk / 2 - 4, h); H.grads.set(gk, g); }
+      c.fillStyle = g;
+      c.globalAlpha = cell.stuck ? 0.55 : 0.92; c.fill(); c.globalAlpha = 1;
+    }
     // Walls: under construction while working (they grow and settle, never quite close), closed when idle.
-    c.lineJoin = 'round';
     if (cell.key === 'busy') {
-      hexCtx(c, 0, 0, r); c.setLineDash([3, 4]); c.strokeStyle = col.line; c.lineWidth = 1.4; c.stroke();
-      const per = 6 * r;
+      stamp(c, cm, sprite(`d${col.line}${r}`, pxScale(cm), 2 * r + 4, 2 * r + 4, r + 2, r + 2, (g) => {
+        g.lineJoin = 'round'; hexCtx(g, 0, 0, r); g.setLineDash([3, 4]); g.strokeStyle = col.line; g.lineWidth = 1.4; g.stroke();
+      }));
+      const per = 6 * r, start = (ph % 1) * per;
       const prog = 0.55 + 0.4 * (0.5 + 0.5 * (0.6 * Math.sin(tt * t.buildA + ph) + 0.4 * Math.sin(tt * t.buildB + ph * 2.3)));
-      hexCtx(c, 0, 0, r); c.setLineDash([per * prog, per]); c.lineDashOffset = -(ph % 1) * per;
-      c.strokeStyle = cell.stuck ? col.bad : col.honey; c.lineWidth = 3; c.stroke(); c.setLineDash([]); c.lineDashOffset = 0;
+      hexArc(c, r, start, Math.min(per, start + per * prog));
+      c.lineJoin = 'round'; c.strokeStyle = cell.stuck ? col.bad : col.honey; c.lineWidth = 3; c.stroke();
     } else {
-      hexCtx(c, 0, 0, r); c.strokeStyle = cell.key === 'ready' ? col.ready : col.honey; c.lineWidth = 2.4; c.stroke();
-      c.textAlign = 'center';
-      c.font = cell.key === 'asks' ? '800 24px Figtree, Segoe UI, sans-serif' : '800 18px Figtree, Segoe UI, sans-serif';
-      c.fillStyle = cell.key === 'asks' ? col.bad : col.ready;
-      c.fillText(cell.key === 'asks' ? '?' : '✓', 0, cell.key === 'asks' ? 2 : -2);
+      const asks = cell.key === 'asks', wall = cell.key === 'ready' ? col.ready : col.honey, ink = asks ? col.bad : col.ready;
+      stamp(c, cm, sprite(`c${asks}${wall}${ink}${r}`, pxScale(cm), 2 * r + 6, 2 * r + 6, r + 3, r + 3, (g) => {
+        g.lineJoin = 'round'; hexCtx(g, 0, 0, r); g.strokeStyle = wall; g.lineWidth = 2.4; g.stroke();
+        g.textAlign = 'center'; g.fillStyle = ink;
+        g.font = asks ? '800 24px Figtree, Segoe UI, sans-serif' : '800 18px Figtree, Segoe UI, sans-serif';
+        g.fillText(asks ? '?' : '✓', 0, asks ? 2 : -2);
+      }));
     }
     const lab = label(cell.name, H.mt > 0.5 ? 1.3 : 1);
     c.drawImage(lab.cv, -lab.w / 2, R * 0.52 - lab.base, lab.w, lab.h);
     // The session's bee (after its flight has landed) and a small worker bee per sub-agent.
     if (cell.key === 'busy' && cell.landing <= now) {
       const [bx, by, d] = beeAt(t, cell.stuck ? tt * 0.25 : time, ph);
-      drawBee(c, t, bx, by - 10 + (cell.stuck ? 3 : 0), time, 1, d, cell.stuck);
+      drawBee(c, cm, t, bx, by - 10 + (cell.stuck ? 3 : 0), time, 1, d, cell.stuck);
     }
     cell.subs.forEach((st2, i) => {
       const w = workerAt(cell, st2, i, time);
       if (w.away) H.away.push([st2, w]);
-      else drawBee(c, st2, w.x, w.y, time, 0.62, w.dir, false, w.pollen);
+      else drawBee(c, cm, st2, w.x, w.y, time, 0.62, w.dir, false, w.pollen);
     });
-    c.restore();
   }
   // A cell's name, drawn once into a small image at the canvas's pixel scale (text shaping every frame is costly).
   const labels = new Map();
@@ -753,7 +822,7 @@
     labels.set(key, l);
     return l;
   }
-  function drawFlights(c, now, time) {
+  function drawFlights(c, m, now, time) {
     H.flights = H.flights.filter((f) => now < f.t0 + f.dur);
     for (const f of H.flights) {
       let k = (now - f.t0) / f.dur;
@@ -765,10 +834,10 @@
       const cr = (a, b, cc, dd) => 0.5 * (2 * b + (-a + cc) * u + (2 * a - 5 * b + 4 * cc - dd) * u * u + (-a + 3 * b - 3 * cc + dd) * u * u * u);
       const x = cr(p0[0], p1[0], p2[0], p3[0]), y = cr(p0[1], p1[1], p2[1], p3[1]);
       const dir = p2[0] >= p1[0] ? 1 : -1;
-      drawBee(c, f.t, x, y + 2 * Math.sin(time * 7 + f.t0), time, 1, dir, false);
+      drawBee(c, m, f.t, x, y + 2 * Math.sin(time * 7 + f.t0), time, 1, dir, false);
     }
   }
-  if (document.fonts) document.fonts.addEventListener('loadingdone', () => labels.clear());
+  if (document.fonts) document.fonts.addEventListener('loadingdone', () => { labels.clear(); sprites.clear(); });
   // covered: the app found the window fully hidden behind others (no frames, no rebuilds until it shows again).
   let frameTimer = 0, rafId = 0, outOfView = false, covered = false, staleWhileCovered = false;
   function wakeHive() { if (!frameTimer && !rafId) rafId = requestAnimationFrame(frame); }
@@ -831,26 +900,28 @@
     if (!H.bg) drawBackground(cv);
     const c = cv.getContext('2d');
     c.setTransform(1, 0, 0, 1, 0, 0);
-    c.clearRect(0, 0, cv.width, cv.height);
-    if (e < 1) { c.globalAlpha = 1 - e; c.drawImage(H.bg, 0, 0); c.globalAlpha = 1; }
+    // Full banner: the comb replaces last frame in one copy; compact: clear, then the comb fading out.
+    if (e === 0) { c.globalCompositeOperation = 'copy'; c.drawImage(H.bg, 0, 0); c.globalCompositeOperation = 'source-over'; }
+    else { c.clearRect(0, 0, cv.width, cv.height); if (e < 1) { c.globalAlpha = 1 - e; c.drawImage(H.bg, 0, 0); c.globalAlpha = 1; } }
     H.away = [];
     if (e === 0) {
-      c.setTransform(map.dpr * map.s, 0, 0, map.dpr * map.s, map.dpr * map.ox, map.dpr * map.oy);
-      for (const cell of H.cells) drawCell(c, cell, now, time);
+      const m = [map.dpr * map.s, 0, 0, map.dpr * map.s, map.dpr * map.ox, map.dpr * map.oy];
+      for (const cell of H.cells) drawCell(c, m, cell, now, time);
       // Foraging workers fly over every cell, so they are drawn after all of them.
-      for (const [st2, w] of H.away) drawBee(c, st2, w.x, w.y, time, 0.62, w.dir, false, w.pollen);
-      drawFlights(c, now, time);
+      for (const [st2, w] of H.away) drawBee(c, m, st2, w.x, w.y, time, 0.62, w.dir, false, w.pollen);
+      drawFlights(c, m, now, time);
     } else {
-      for (const d of H.drawn) {
-        c.setTransform(map.dpr * d.s, 0, 0, map.dpr * d.s, map.dpr * d.px, map.dpr * d.py);
-        drawCell(c, { ...d.cell, x: 0, y: 0 }, now, time);
-      }
+      for (const d of H.drawn) drawCell(c, [map.dpr * d.s, 0, 0, map.dpr * d.s, map.dpr * d.px, map.dpr * d.py], { ...d.cell, x: 0, y: 0 }, now, time);
     }
     if (H.mt !== goal) { rafId = requestAnimationFrame(frame); return; }
-    // Frame budget: 30 a second while you use the widget, 8 while bees work or fly and it is not focused, 4 calm.
+    // Frame budget: 30 a second while you use the widget or bees work or fly, focused or not; 15 when calm.
     const lively = H.cells.some((x) => x.key === 'busy' || x.subs.length) || H.flights.length;
-    const fps = document.hasFocus() || H.hover ? 30 : lively ? 8 : 4;
-    later(1000 / fps);
+    const fps = document.hasFocus() || H.hover || lively ? 30 : 15;
+    // Frames on an even clock: each is due one interval after the last one was due (reset after a stall), and the
+    // timer wakes a little early so the screen refresh it waits for lands on time.
+    const iv = 1000 / fps;
+    H.due = H.due && nowMs - H.due < iv ? H.due + iv : nowMs + iv;
+    later(Math.max(0, H.due - performance.now() - 4));
   }
   document.addEventListener('visibilitychange', () => { if (!document.hidden) wakeHive(); });
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { H.colors = null; H.bg = null; });
