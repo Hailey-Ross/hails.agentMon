@@ -73,7 +73,7 @@ agentmon-run release --session tests                     # give it back (or it e
 
 agentmon-run batch -- "cargo test -p a" "cargo test -p b"   # one slot, commands back to back (--keep-going)
 agentmon-run --exclusive -- my-perf-test.exe               # takes every slot: waits for a clear machine, keeps it clear
-agentmon-run --lock auto -- cargo test                     # never alongside another job in this repo
+agentmon-run --lock device -- flash-and-test.cmd             # never alongside another job that locks `device`
 agentmon-run --after-game -- cargo build --release         # not while you play; first in line once the game ends
 agentmon-run status                                        # the queue
 ```
@@ -87,7 +87,12 @@ benchmarks) or one that launches a game, never just to be safe.
 A hold belongs to the Claude Code session that took it (or the terminal, outside Claude Code) and to its
 `--session` name: only commands from that session with the same name run inside it, so two agents of one session
 (sub-agents share its process) still take turns. A hold without a name covers everything the session runs.
-`--lock NAME` works with any name two jobs share (a target folder, a device, a test database).
+Jobs that cannot collide run side by side. Every entry locks what it could collide on, on its own: a cargo build the
+folder it builds into (`--target-dir`, `CARGO_TARGET_DIR` or its workspace's `target`), an MSBuild or dotnet build its
+project folder, and anything else (a script, a hold) its git repo plus that repo's cargo output folder. So two agents
+building into different folders, say in two worktrees, run at once, while two builds into one folder take turns. A
+waiting entry says which job and which folder it waits for. `--lock NAME` adds a lock any two jobs can share (a
+device, a port, a test database); `--lock none` drops the automatic one for a job that is safe beside anything.
 
 Builds started any other way still count. While the widget runs, a build tool started outside the gate while the
 machine is full (cargo, rustc, MSBuild, CMake, Ninja, cl, link) is paused until a slot frees up, and resumed after 20

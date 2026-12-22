@@ -8,8 +8,9 @@
 //!
 //! OPTIONS: --session NAME   who this is (default: KITTEN_SESSION, else the folder name)
 //!          --exclusive      take every slot (only for tests that need a quiet machine or launch a game)
-//!          --lock NAME      never run at the same time as another job with this lock (repeatable);
-//!                           --lock auto = the git repo of the current folder
+//!          --lock NAME      never run at the same time as another job with this lock (repeatable). Every entry
+//!                           also locks what it could collide on: a cargo or MSBuild build its output folder,
+//!                           anything else its git repo and that repo's cargo output folder. --lock none: skip that
 //!          --after-game     wait while the user plays a game: keep this place in line (others behind may go
 //!                           first meanwhile), then take the next free slot when the game ends
 //!          --wait-max MIN   give up after waiting this many minutes (exit 3)
@@ -99,6 +100,66 @@ fn repo_root(cwd: &str) -> Option<String> {
     Some(if p.file_name().is_some_and(|n| n == ".git") { p.parent()?.display().to_string() } else { common })
 }
 
+/// A path as a lock key: `..` and `.` resolved, lowercase, backslashes, no trailing slash.
+fn norm(p: &std::path::Path) -> String {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::ParentDir => { out.pop(); }
+            Component::CurDir => {}
+            c => out.push(c),
+        }
+    }
+    out.display().to_string().replace('/', "\\").trim_end_matches('\\').to_lowercase()
+}
+
+/// What a command could collide on, as locks. A cargo build: the folder it builds into (`--target-dir`,
+/// CARGO_TARGET_DIR, else its workspace's `target`), so builds into different folders run side by side. An MSBuild
+/// or dotnet build: its project folder (obj and bin live there). Anything else (a script, a hold): its git repo (or
+/// folder) and the cargo output folder it would use, since what it runs cannot be told from outside.
+fn auto_locks(cmd: &[String], cwd: &str, target_env: Option<String>) -> Vec<String> {
+    use std::path::{Path, PathBuf};
+    let base = Path::new(cwd);
+    let abs = |s: &str| -> PathBuf { let p = Path::new(s.trim_matches('"')); if p.is_absolute() { p.to_path_buf() } else { base.join(p) } };
+    let words: Vec<&str> = cmd.iter().flat_map(|c| c.split_whitespace()).collect();
+    let tool = |w: &str| Path::new(w.trim_matches('"')).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let flag = |name: &str| -> Option<&str> {
+        words.iter().enumerate().find_map(|(i, w)| {
+            w.strip_prefix(&format!("{name}=")).or_else(|| (*w == name).then(|| words.get(i + 1).copied()).flatten())
+        })
+    };
+    let env_target = target_env.filter(|v| !v.is_empty()).map(|v| abs(&v));
+    // The outermost cargo workspace above `start`, else the nearest package: where its `target` folder is.
+    let cargo_out = |start: &Path| -> Option<String> {
+        let (mut nearest, mut workspace) = (None, None);
+        for d in start.ancestors() {
+            if let Ok(t) = std::fs::read_to_string(d.join("Cargo.toml")) {
+                nearest.get_or_insert(d.to_path_buf());
+                if t.contains("[workspace]") {
+                    workspace = Some(d.to_path_buf());
+                }
+            }
+        }
+        workspace.or(nearest).map(|r| format!("out:{}", norm(&r.join("target"))))
+    };
+    if words.iter().any(|w| tool(w) == "cargo") {
+        if let Some(d) = flag("--target-dir").map(|d| abs(d)).or(env_target.clone()) {
+            return vec![format!("out:{}", norm(&d))];
+        }
+        let start = flag("--manifest-path").and_then(|m| abs(m).parent().map(Path::to_path_buf)).unwrap_or_else(|| base.to_path_buf());
+        if let Some(o) = cargo_out(&start) {
+            return vec![o];
+        }
+    } else if words.iter().any(|w| matches!(tool(w).as_str(), "msbuild" | "dotnet")) {
+        let proj = words.iter().find(|w| { let l = w.to_lowercase(); [".sln", ".slnx", ".csproj", ".vcxproj", ".fsproj"].iter().any(|e| l.trim_matches('"').ends_with(e)) });
+        let dir = proj.and_then(|p| abs(p).parent().map(Path::to_path_buf)).unwrap_or_else(|| base.to_path_buf());
+        return vec![format!("out:{}", norm(&dir))];
+    }
+    let mut l = vec![repo_root(cwd).map(|r| r.to_lowercase()).unwrap_or_else(|| norm(base))];
+    l.extend(env_target.map(|d| format!("out:{}", norm(&d))).or_else(|| cargo_out(base)));
+    l
+}
 fn snapshot() -> (Vec<live::Proc>, Vec<Ticket>) {
     let procs = live::processes();
     let tickets = {
@@ -200,8 +261,8 @@ fn wait_turn(ticket: &mut Ticket, opts: &Opts) -> Result<(), u8> {
             "an exclusive job is running".to_string()
         } else if ticket.exclusive && jobs > 0 {
             format!("waiting for the machine to clear ({jobs} running)")
-        } else if tickets.iter().any(|t| t.running && t.locks.iter().any(|l| ticket.locks.contains(l))) {
-            "another job holds the same lock".to_string()
+        } else if let Some((t, l)) = tickets.iter().filter(|t| t.running).find_map(|t| t.locks.iter().find(|l| ticket.locks.contains(l)).map(|l| (t, l))) {
+            format!("\"{}\" is using {}", t.session, l.strip_prefix("out:").map(|o| format!("the build folder {o}")).unwrap_or_else(|| l.clone()))
         } else {
             format!("{jobs} heavy job{} running, CPU {load:.0}%, {:.1} GB free", if jobs == 1 { "" } else { "s" }, m.free_gb)
         };
@@ -244,16 +305,17 @@ fn main() -> ExitCode {
     };
     let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
     let mut o = Opts { session: std::env::var("KITTEN_SESSION").unwrap_or_default(), exclusive: false, locks: Vec::new(), wait_max: None, keep_going: false, hold_for: 30 * 60_000, after_game: false };
+    let mut no_auto = false;
     let mut i = 0;
     while i < opt_args.len() {
         let next = opt_args.get(i + 1).cloned();
         match (opt_args[i].as_str(), next) {
             ("--session", Some(v)) => { o.session = v; i += 1; }
             ("--lock", Some(v)) => {
-                if v == "auto" {
-                    if let Some(r) = repo_root(&cwd) { o.locks.push(r.to_lowercase()); }
-                } else {
-                    o.locks.push(v.to_lowercase());
+                match v.as_str() {
+                    "none" => no_auto = true,
+                    "auto" => {}
+                    _ => o.locks.push(v.to_lowercase()),
                 }
                 i += 1;
             }
@@ -265,6 +327,14 @@ fn main() -> ExitCode {
             _ => return usage(),
         }
         i += 1;
+    }
+    // Every entry locks what it could collide on, unless `--lock none` says it is safe beside anything.
+    if !no_auto && matches!(mode.as_str(), "run" | "batch" | "hold") {
+        for l in auto_locks(&cmd, &cwd, std::env::var("CARGO_TARGET_DIR").ok()) {
+            if !o.locks.contains(&l) {
+                o.locks.push(l);
+            }
+        }
     }
     let named = !o.session.is_empty();
     if !named {
@@ -399,5 +469,33 @@ mod tests {
         assert_eq!(parse_duration("45s"), Some(45_000));
         assert_eq!(parse_duration("1h30m"), Some(90 * 60_000));
         assert_eq!(parse_duration("2x"), None);
+    }
+
+    #[test]
+    fn auto_locks_key_on_what_can_collide() {
+        let root = std::env::temp_dir().join(format!("agentmon-locks-{}", std::process::id()));
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("crates\\a")).unwrap();
+        std::fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/a\"]\n").unwrap();
+        std::fs::write(ws.join("crates\\a\\Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let a = ws.join("crates\\a").display().to_string();
+        let out = format!("out:{}", norm(&ws.join("target")));
+        // A cargo build in a member crate locks its workspace's target folder.
+        assert_eq!(auto_locks(&s(&["cargo", "test", "-p", "a"]), &a, None), vec![out.clone()]);
+        // Through a wrapper too (the build-gate idiom), and as one batch string.
+        assert_eq!(auto_locks(&s(&["cmd", "/c", "start", "/b", "/wait", "/low", "cargo", "build"]), &a, None), vec![out.clone()]);
+        assert_eq!(auto_locks(&s(&["cargo build -p a"]), &a, None), vec![out.clone()]);
+        // Another output folder: its own lock, so the two builds can run side by side.
+        let other = format!("out:{}", norm(&root.join("t2")));
+        assert_eq!(auto_locks(&s(&["cargo", "build", "--target-dir", "..\\..\\..\\t2"]), &a, None), vec![other.clone()]);
+        assert_eq!(auto_locks(&s(&["cargo", "build"]), &a, Some(root.join("t2").display().to_string())), vec![other]);
+        // A script in the workspace locks the folder and the cargo output it would use, so it never runs beside a build there.
+        let script = auto_locks(&s(&["pwsh", "-File", "test.ps1"]), &ws.display().to_string(), None);
+        assert!(script.contains(&out), "{script:?}");
+        // MSBuild: the project's folder.
+        let sln = ws.join("app\\app.sln").display().to_string();
+        assert_eq!(auto_locks(&s(&["msbuild", &sln]), &a, None), vec![format!("out:{}", norm(&ws.join("app")))]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
