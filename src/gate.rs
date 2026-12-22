@@ -1,7 +1,7 @@
 //! The build gate: keeps heavy work (builds, tests, games) from piling up on the machine.
 //!
 //! - `agentmon-run -- <command>` takes a ticket in the queue folder, waits until the gate admits it (first come,
-//!   first served; a slot free; CPU and memory to spare), then runs the command.
+//!   first served; a slot free; memory to spare), then runs the command.
 //! - Heavy work started any other way still counts against the slots. While the widget runs it pauses such a
 //!   build (suspends it) when the machine is full, and resumes it when a slot frees, when the widget closes, or
 //!   on the widget's next start. Games are never paused.
@@ -10,6 +10,8 @@
 //! - Game mode: while the user plays a game (a program in a game library folder, or one on gate.json "play"),
 //!   every running job drops to Idle priority, and gets its own priority back when the game ends. The widget
 //!   publishes the game in gaming.json; `--after-game` entries wait while it is there (see `parked`).
+//! - Sharing: while two or more jobs run at once, all of them drop to Idle priority; the one left gets its own back.
+//!   An exclusive job takes every slot: it waits for an empty machine and nothing starts beside it.
 //!
 //! Everything lives in %LOCALAPPDATA%\agentMon: queue\*.json (tickets), queue\*.canceled (the user canceled that
 //! ticket from the widget), gate.json (settings, optional), gate-paused.json (what the widget paused), gate.log
@@ -553,18 +555,19 @@ pub fn resume_leftovers() {
     let _ = std::fs::remove_file(path);
 }
 
-/// Whether one more job may start now, given what already runs.
-pub fn room(cfg: &Config, m: &Machine, cpu: f64, jobs: usize, last_admit: u64, now: u64) -> bool {
+/// Whether one more job may start now, given what already runs: a free slot, enough memory, and the last start
+/// settled. CPU load does not keep a second job out; jobs sharing the machine drop to Idle instead (see `lowering`).
+pub fn room(cfg: &Config, m: &Machine, jobs: usize, last_admit: u64, now: u64) -> bool {
     if jobs == 0 {
         return true;
     }
-    jobs < slots(cfg, m) && cpu < cfg.max_cpu && m.free_gb >= cfg.min_free_gb && now.saturating_sub(last_admit) >= cfg.ramp_secs * 1000
+    jobs < slots(cfg, m) && m.free_gb >= cfg.min_free_gb && now.saturating_sub(last_admit) >= cfg.ramp_secs * 1000
 }
 
 /// Whether `me` (first in line) may start: nothing exclusive running; if `me` is exclusive, nothing at all
-/// running; no running ticket sharing one of its locks; and room on the machine.
+/// running (it takes every slot); no running ticket sharing one of its locks; and room on the machine.
 #[allow(dead_code)]
-pub fn admissible(me: &Ticket, tickets: &[Ticket], cfg: &Config, m: &Machine, cpu: f64, jobs: usize, last: u64, now: u64) -> bool {
+pub fn admissible(me: &Ticket, tickets: &[Ticket], cfg: &Config, m: &Machine, jobs: usize, last: u64, now: u64) -> bool {
     let running: Vec<&Ticket> = tickets.iter().filter(|t| t.running && t.path != me.path).collect();
     if running.iter().any(|t| t.exclusive) {
         return false;
@@ -575,7 +578,7 @@ pub fn admissible(me: &Ticket, tickets: &[Ticket], cfg: &Config, m: &Machine, cp
     if running.iter().any(|t| t.locks.iter().any(|l| me.locks.contains(l))) {
         return false;
     }
-    room(cfg, m, cpu, jobs, last, now)
+    room(cfg, m, jobs, last, now)
 }
 
 /// Whether hold `t` covers a command from `owner` run under `session`. Sub-agents run inside their parent's
@@ -675,9 +678,9 @@ impl Keeper {
         found
     }
 
-    /// While a game runs, every job the gate let run (and every outside build left running) drops to Idle;
-    /// after the game, each gets back the priority it had.
-    fn game_mode(&mut self, procs: &[Proc], tickets: &[Ticket], outs: &[Outsider]) -> Option<String> {
+    /// Jobs drop to Idle while a game runs, or while two or more jobs share the machine; each gets back the
+    /// priority it had once that ends. A hold's own agent session is never lowered, only the commands it runs.
+    fn lowering(&mut self, procs: &[Proc], tickets: &[Ticket], outs: &[Outsider]) -> Option<String> {
         let alive: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
         self.lowered.retain(|pid, _| alive.contains(pid));
         let game = self.playing(procs);
@@ -689,29 +692,46 @@ impl Keeper {
             }
             self.gaming = game.clone();
         }
-        let Some(game) = game else {
-            if !self.lowered.is_empty() {
-                log("game ended: jobs back to their own priority");
-                self.restore_priorities();
+        let running: Vec<&Ticket> = tickets.iter().filter(|t| t.running).collect();
+        let outs: Vec<&Outsider> = outs.iter().filter(|o| !o.game && !self.paused.contains_key(&o.pid)).collect();
+        let shared = running.len() + outs.len() >= 2;
+        let mut roots: Vec<u32> = Vec::new();
+        if game.is_some() || shared {
+            for t in &running {
+                if t.kind == "hold" {
+                    roots.extend(procs.iter().filter(|p| p.exe == "agentmon-run.exe" && owner_of(p.pid, procs) == t.pid).map(|p| p.pid));
+                } else {
+                    roots.push(t.pid);
+                }
             }
-            return None;
-        };
-        let roots = tickets.iter().filter(|t| t.running).map(|t| t.pid).chain(outs.iter().filter(|o| !o.game).map(|o| o.pid));
-        let mut pids: Vec<u32> = Vec::new();
-        for r in roots {
-            pids.push(r);
-            pids.extend(descendants(r, procs));
+            roots.extend(outs.iter().map(|o| o.pid));
         }
-        let first = self.lowered.is_empty() && !pids.is_empty();
-        for pid in pids {
+        let mut want: HashSet<u32> = HashSet::new();
+        for r in roots {
+            want.insert(r);
+            want.extend(descendants(r, procs));
+        }
+        let was_lowered = !self.lowered.is_empty();
+        let back: Vec<u32> = self.lowered.keys().copied().filter(|p| !want.contains(p)).collect();
+        for pid in back {
+            if let Some(class) = self.lowered.remove(&pid) {
+                if class != 0 {
+                    set_priority(pid, class);
+                }
+            }
+        }
+        for &pid in &want {
             if !self.lowered.contains_key(&pid) {
                 self.lowered.insert(pid, set_priority(pid, IDLE_PRIORITY_CLASS));
             }
         }
-        if first {
-            log(&format!("{game} is running: jobs drop to Idle priority"));
+        match (&game, was_lowered, !self.lowered.is_empty()) {
+            (Some(g), false, true) => log(&format!("{g} is running: jobs drop to Idle priority")),
+            (None, false, true) => log("two jobs share the machine: both drop to Idle priority"),
+            (_, true, false) => log("jobs back to their own priority"),
+            _ => {}
         }
-        Some(game)
+        game
     }
 
     /// The user stopped a build started outside the gate: a build tool's whole tree, never a game.
@@ -794,7 +814,7 @@ impl Keeper {
                 let ticket_first = tickets.iter().any(|t| !t.running && !parked(t, gaming) && t.created < at);
                 // A pause never lasts more than 20 minutes, whatever else is running.
                 let overdue = now.saturating_sub(at) > 20 * 60_000;
-                if overdue || (!ticket_first && room(&self.cfg, &m, load, active, last_admit(), now)) {
+                if overdue || (!ticket_first && room(&self.cfg, &m, active, last_admit(), now)) {
                     let pids = tree(root, procs);
                     set_suspended(&pids, false);
                     self.released.insert(root);
@@ -817,7 +837,7 @@ impl Keeper {
             }
         }
 
-        let gaming = self.game_mode(procs, &tickets, &outs);
+        let gaming = self.lowering(procs, &tickets, &outs);
 
         let jobs: Vec<Value> = tickets
             .iter()
@@ -875,19 +895,18 @@ mod tests {
     #[test]
     fn an_empty_machine_always_takes_a_job() {
         let m = Machine { cores: 4, total_gb: 8.0, free_gb: 1.0 };
-        assert!(room(&cfg(), &m, 99.0, 0, 0, 1));
+        assert!(room(&cfg(), &m, 0, 0, 1));
     }
 
     #[test]
-    fn a_second_job_needs_a_slot_cpu_memory_and_the_ramp() {
+    fn a_second_job_needs_a_slot_memory_and_the_ramp_not_idle_cpu() {
         let m = Machine { cores: 32, total_gb: 64.0, free_gb: 20.0 };
         let now = 1_000_000;
-        assert!(room(&cfg(), &m, 40.0, 1, now - 31_000, now));
-        assert!(!room(&cfg(), &m, 40.0, 2, now - 31_000, now), "slots full");
-        assert!(!room(&cfg(), &m, 85.0, 1, now - 31_000, now), "cpu busy");
-        assert!(!room(&cfg(), &m, 40.0, 1, now - 5_000, now), "still ramping");
+        assert!(room(&cfg(), &m, 1, now - 31_000, now));
+        assert!(!room(&cfg(), &m, 2, now - 31_000, now), "slots full");
+        assert!(!room(&cfg(), &m, 1, now - 5_000, now), "still ramping");
         let low = Machine { free_gb: 3.0, ..m };
-        assert!(!room(&cfg(), &low, 40.0, 1, now - 31_000, now), "memory short");
+        assert!(!room(&cfg(), &low, 1, now - 31_000, now), "memory short");
     }
 
     #[test]
@@ -899,16 +918,18 @@ mod tests {
         };
         let me = t("me", false, false, &["repo-a"]);
         // A plain job next to another plain job: room decides.
-        assert!(admissible(&me, &[t("x", true, false, &[])], &cfg(), &m, 20.0, 1, 0, now));
+        assert!(admissible(&me, &[t("x", true, false, &[])], &cfg(), &m, 1, 0, now));
         // Not next to an exclusive one.
-        assert!(!admissible(&me, &[t("x", true, true, &[])], &cfg(), &m, 20.0, 1, 0, now));
+        assert!(!admissible(&me, &[t("x", true, true, &[])], &cfg(), &m, 1, 0, now));
         // Not next to a job holding the same lock, even with room.
-        assert!(!admissible(&me, &[t("x", true, false, &["repo-a"])], &cfg(), &m, 20.0, 1, 0, now));
-        assert!(admissible(&me, &[t("x", true, false, &["repo-b"])], &cfg(), &m, 20.0, 1, 0, now));
+        assert!(!admissible(&me, &[t("x", true, false, &["repo-a"])], &cfg(), &m, 1, 0, now));
+        assert!(admissible(&me, &[t("x", true, false, &["repo-b"])], &cfg(), &m, 1, 0, now));
         // An exclusive job waits for an empty machine.
         let ex = t("ex", false, true, &[]);
-        assert!(!admissible(&ex, &[t("x", true, false, &[])], &cfg(), &m, 20.0, 1, 0, now));
-        assert!(admissible(&ex, &[], &cfg(), &m, 20.0, 0, 0, now));
+        assert!(!admissible(&ex, &[t("x", true, false, &[])], &cfg(), &m, 1, 0, now));
+        assert!(admissible(&ex, &[], &cfg(), &m, 0, 0, now));
+        // With two slots, nothing joins a running exclusive job, not even when a slot looks free.
+        assert!(!admissible(&t("y", false, false, &[]), &[t("ex", true, true, &[])], &cfg(), &m, 1, 0, now));
     }
 
     #[test]

@@ -72,11 +72,17 @@ agentmon-run --session tests -- cargo test -p skate-game # so does this; no one 
 agentmon-run release --session tests                     # give it back (or it ends after 45 min / when the session closes)
 
 agentmon-run batch -- "cargo test -p a" "cargo test -p b"   # one slot, commands back to back (--keep-going)
-agentmon-run --exclusive -- my-perf-test.exe               # waits for a clear machine, keeps it clear
+agentmon-run --exclusive -- my-perf-test.exe               # takes every slot: waits for a clear machine, keeps it clear
 agentmon-run --lock auto -- cargo test                     # never alongside another job in this repo
 agentmon-run --after-game -- cargo build --release         # not while you play; first in line once the game ends
 agentmon-run status                                        # the queue
 ```
+
+**Sharing the machine.** When two jobs run at once (two slots, `"maxSlots": 2`), both drop to Low priority, along with
+everything they start, so neither slows the PC down; when one ends, the other gets its own priority back. A second job
+starts whenever a slot is free and memory allows, whatever the CPU load. `--exclusive` takes every slot: it waits until
+nothing else runs, and nothing starts beside it. Use it only for a test that needs a quiet machine (timing,
+benchmarks) or one that launches a game, never just to be safe.
 
 A hold belongs to the Claude Code session that took it (or the terminal, outside Claude Code) and to its
 `--session` name: only commands from that session with the same name run inside it, so two agents of one session
@@ -118,7 +124,7 @@ when game mode starts and ends, and which program wrote the line.
 Settings (optional) go in `%LOCALAPPDATA%\agentMon\gate.json`, for example
 `{ "maxSlots": 1, "maxCpu": 70, "minFreeGb": 6, "pauseOutsiders": true, "games": ["mygame*"], "play": ["mygame.exe", "D:\\Games\\Port\\port.exe"] }`.
 `"maxSlots": "auto"` lets several jobs run at once on a big machine (about one per 8 cores and 16 GB, 1 to 4, while
-CPU load is under `maxCpu` and `minFreeGb` is free). `"games"` are heavy apps that agents run (a game build under
+`minFreeGb` is free; `maxCpu` only decides when a build started outside the gate is paused). `"games"` are heavy apps that agents run (a game build under
 test): they take a slot like a build and are never paused. `"play"` are games you play, for game mode.
 
 ## Install

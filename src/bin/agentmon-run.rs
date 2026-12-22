@@ -7,7 +7,7 @@
 //!   agentmon-run status                                   print the queue
 //!
 //! OPTIONS: --session NAME   who this is (default: KITTEN_SESSION, else the folder name)
-//!          --exclusive      keep every other job out while this runs (timing-sensitive work)
+//!          --exclusive      take every slot (only for tests that need a quiet machine or launch a game)
 //!          --lock NAME      never run at the same time as another job with this lock (repeatable);
 //!                           --lock auto = the git repo of the current folder
 //!          --after-game     wait while the user plays a game: keep this place in line (others behind may go
@@ -167,7 +167,7 @@ fn wait_turn(ticket: &mut Ticket, opts: &Opts) -> Result<(), u8> {
             }
             continue;
         }
-        if ahead == 0 && gate::admissible(ticket, &tickets, &cfg, &m, load, jobs, gate::last_admit(), now) {
+        if ahead == 0 && gate::admissible(ticket, &tickets, &cfg, &m, jobs, gate::last_admit(), now) {
             // One admission at a time across all runners: a lock file only one of them can create.
             let lock_path = gate::dir().join("gate-admit.lock");
             if let Ok(meta) = std::fs::metadata(&lock_path) {
