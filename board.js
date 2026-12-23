@@ -1089,17 +1089,27 @@
     },
     queue(st) {
       const p = gateParts(st);
-      const head = `<div class="head"><h1>Orchestration queue</h1><p>Builds and tests from every agent, one at a time.</p></div>`;
+      const head = `<div class="head"><h1>Orchestration queue</h1><p>Builds and tests from every agent, taking turns.</p></div>`;
       if (!p) return head + card('none', '', 'The gate is starting', null, '', '<div class="empty">No queue data yet.</div>');
       const howto = `<div class="rows mono-help">
+        <div class="sub"><b>agentmon-run guide</b> · the rules, for any agent · <b>agentmon-run checkin</b> · say hello, get the news</div>
         <div class="sub"><b>agentmon-run -- &lt;command&gt;</b> · wait for a turn, then run it</div>
         <div class="sub"><b>agentmon-run hold --for 45m</b> · keep one slot for a series, then <b>agentmon-run release</b></div>
         <div class="sub"><b>agentmon-run batch -- "a" "b"</b> · several commands in one turn</div>
-        <div class="sub"><b>--exclusive</b> keeps the machine clear · <b>--lock auto</b> keeps jobs on one repo apart</div></div>`;
+        <div class="sub"><b>--exclusive</b> takes every slot · jobs that could collide take turns on their own</div></div>`;
+      const ago = (m) => (m < 5 ? 'just now' : m < 60 ? `${m} min ago` : `${Math.floor(m / 60)} h ago`);
+      const seen = p.g.checkins || [];
+      // Agents check in while they have work for the gate; 30 minutes without a check-in counts as idle.
+      const active = seen.filter((c) => c.mins < 30).length;
+      const agents = seen.length ? `<div class="rows">${seen.map((c) => c.mins < 30
+        ? `<div class="sub"><b>${esc(c.session)}</b> · active · checked in ${ago(c.mins)}</div>`
+        : `<div class="sub" style="opacity:.55"><b>${esc(c.session)}</b> · idle · last check-in ${ago(c.mins)}</div>`).join('')}</div>`
+        : '<div class="empty">No agent has checked in today.</div>';
       return head + `<div class="grid-home"><div class="col">
           ${card('q-now', p.g.jobs.length ? 'busy' : '', 'Running now', p.g.jobs.length || null, '', p.gauges + p.now)}
         </div><div class="col">
           ${card('q-next', p.g.waiting.length ? 'warn' : '', 'Up next', p.g.waiting.length || null, '', '<div class="hint">In turn order. Start times come from how long the same command took before.</div>' + p.next)}
+          ${card('q-agents', active ? 'busy' : '', 'Agents', active || null, '', agents)}
         </div></div><div class="foot">${card('q-how', '', 'How agents join', null, '', howto)}</div>`;
     },
   };

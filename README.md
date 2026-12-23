@@ -75,7 +75,10 @@ agentmon-run batch -- "cargo test -p a" "cargo test -p b"   # one slot, commands
 agentmon-run --exclusive -- my-perf-test.exe               # takes every slot: waits for a clear machine, keeps it clear
 agentmon-run --lock device -- flash-and-test.cmd             # never alongside another job that locks `device`
 agentmon-run --after-game -- cargo build --release         # not while you play; first in line once the game ends
-agentmon-run status                                        # the queue
+agentmon-run status                                        # the queue, with estimated start and end times
+agentmon-run status --json                                 # the same for scripts and agents
+agentmon-run guide                                         # how agents use the gate (the current rules)
+agentmon-run checkin --session me                          # check in: shows on the Queue page, prints what to know now
 ```
 
 **Sharing the machine.** When two jobs run at once (two slots, `"maxSlots": 2`), both drop to Low priority, along with
@@ -120,6 +123,11 @@ held slot. Click it twice (the first click asks "Sure?"). The agent's `agentmon-
 and exits with code **4**, so the agent knows not to just start it again. Only your click does that: the widget
 marks the entry as canceled by you, and an entry that disappears any other way is put back in its place, so an
 agent never gets exit 4 by mistake.
+
+**Estimates.** The gate remembers how long each command took the last five times it succeeded. `status` shows when each
+entry should start and end, and a waiting entry prints its estimated start, from those runs; a command it has never
+seen has no estimate (and neither does anything waiting behind it). When an exclusive run is next in line, every waiting
+entry says so, so agents know nothing else starts until it is done. The gate log marks exclusive starts.
 
 Exit codes: the command's own; 2 bad arguments; 3 gave up (`--wait-max`); 4 canceled from the widget.
 `%LOCALAPPDATA%\agentMon\gate.log` records when each entry starts (and how long it waited), when it finishes (exit

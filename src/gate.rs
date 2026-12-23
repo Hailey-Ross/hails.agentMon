@@ -251,6 +251,98 @@ fn ended(pid: u32) -> bool {
     }
 }
 
+fn durations_file() -> PathBuf {
+    dir().join("durations.json")
+}
+
+fn duration_key(cmd: &str) -> String {
+    cmd.trim().to_lowercase().chars().take(240).collect()
+}
+
+/// Remember how long a command took when it succeeded (its last 5 runs), for estimates.
+#[allow(dead_code)]
+pub fn record_duration(cmd: &str, secs: u64) {
+    let p = durations_file();
+    let mut v: Value = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| json!({}));
+    let Some(map) = v.as_object_mut() else { return };
+    let key = duration_key(cmd);
+    let mut runs: Vec<u64> = map.get(&key).and_then(|r| r.as_array()).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+    runs.push(secs);
+    let skip = runs.len().saturating_sub(5);
+    map.insert(key, json!(runs[skip..]));
+    // Forget the least recent commands past 400.
+    while map.len() > 400 {
+        let Some(k) = map.keys().next().cloned() else { break };
+        map.remove(&k);
+    }
+    let _ = std::fs::write(&p, v.to_string());
+}
+
+/// The usual run time of each command seen before (median of its last successful runs), in seconds.
+#[allow(dead_code)]
+pub fn durations() -> HashMap<String, u64> {
+    let v: Value = std::fs::read(durations_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+    v.as_object()
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, r)| {
+                    let mut a: Vec<u64> = r.as_array()?.iter().filter_map(Value::as_u64).collect();
+                    a.sort_unstable();
+                    a.get(a.len() / 2).map(|d| (k.clone(), *d))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// When each entry should start and end (Unix ms), from the usual run times: running entries end after their usual
+/// time (a hold at its expiry), waiting ones start in line order once a slot, their locks and any exclusive entry
+/// allow. None where a command has no history, or waits on one that has none.
+#[allow(dead_code)]
+pub fn forecast(tickets: &[Ticket], slots: usize, usual: &HashMap<String, u64>, gaming: bool, now: u64) -> HashMap<PathBuf, (Option<u64>, Option<u64>)> {
+    let took = |t: &Ticket| usual.get(&duration_key(&t.cmd)).map(|s| s * 1000);
+    let mut out = HashMap::new();
+    // (end, locks, exclusive) of what runs or is planned.
+    let mut busy: Vec<(Option<u64>, &[String], bool)> = Vec::new();
+    for t in tickets.iter().filter(|t| t.running) {
+        let end = if t.kind == "hold" && t.expires > 0 { Some(t.expires) } else { took(t).map(|d| (t.started + d).max(now + 60_000)) };
+        out.insert(t.path.clone(), (Some(t.started), end));
+        busy.push((end, &t.locks, t.exclusive));
+    }
+    let mut line: Vec<&Ticket> = tickets.iter().filter(|t| !t.running && !parked(t, gaming)).collect();
+    line.sort_by_key(|t| (t.created, t.pid));
+    let mut prev = now;
+    for t in line {
+        let mut at = Some(prev);
+        while let Some(s) = at {
+            let active: Vec<&(Option<u64>, &[String], bool)> = busy.iter().filter(|b| b.0.is_none_or(|e| e > s)).collect();
+            let blocked = active.iter().any(|b| b.2)
+                || (t.exclusive && !active.is_empty())
+                || active.iter().any(|b| b.1.iter().any(|l| t.locks.contains(l)))
+                || active.len() >= slots;
+            if !blocked {
+                break;
+            }
+            // The next time something ends; unknown if what blocks has no estimate.
+            at = if active.iter().any(|b| b.0.is_none()) { None } else { active.iter().filter_map(|b| b.0).min() };
+        }
+        let end = at.and_then(|s| took(t).map(|d| s + d));
+        out.insert(t.path.clone(), (at, end));
+        busy.push((end, &t.locks, t.exclusive));
+        match at {
+            Some(s) => prev = s,
+            None => {
+                // Everything behind an unknown start is unknown too.
+                prev = u64::MAX;
+            }
+        }
+        if prev == u64::MAX {
+            break;
+        }
+    }
+    out
+}
+
 /// One line in %LOCALAPPDATA%\agentMon\gate.log (kept under 256 KB, one older file): who removed a ticket and why.
 pub fn log(line: &str) {
     use std::io::Write;
@@ -855,7 +947,15 @@ impl Keeper {
             .map(|t| json!({ "id": ticket_id(t), "pid": t.pid, "session": t.session, "cmd": t.cmd, "created": t.created, "kind": t.kind, "exclusive": t.exclusive, "locks": t.locks,
                 "afterGame": t.after_game }))
             .collect();
+        // Agents that checked in with `agentmon-run checkin` in the last day, newest first (minutes ago, rounded to 5
+        // so the page only redraws when it moved).
+        let seen: Value = std::fs::read(dir().join("checkins.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+        let mut checkins: Vec<(String, u64)> = seen.as_object().map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), now.saturating_sub(v.as_u64()?) / 60_000))).collect()).unwrap_or_default();
+        checkins.retain(|(_, mins)| *mins < 24 * 60);
+        checkins.sort_by_key(|(_, mins)| *mins);
+        let checkins: Vec<Value> = checkins.iter().map(|(s, mins)| json!({ "session": s, "mins": mins / 5 * 5 })).collect();
         json!({
+            "checkins": checkins,
             // Rounded so the page only redraws when something worth seeing moved.
             "cpu": (load / 5.0).round() * 5.0, "freeGb": (m.free_gb * 2.0).round() / 2.0, "totalGb": m.total_gb.round(),
             "cores": m.cores, "slots": cap, "maxCpu": self.cfg.max_cpu, "minFreeGb": self.cfg.min_free_gb,
@@ -907,6 +1007,36 @@ mod tests {
         assert!(!room(&cfg(), &m, 1, now - 5_000, now), "still ramping");
         let low = Machine { free_gb: 3.0, ..m };
         assert!(!room(&cfg(), &low, 1, now - 31_000, now), "memory short");
+    }
+
+    #[test]
+    fn the_forecast_follows_slots_locks_and_exclusive_runs() {
+        let now = 1_000_000_000u64;
+        let t = |name: &str, cmd: &str, running: bool, started: u64, created: u64, exclusive: bool, locks: &[&str]| Ticket {
+            path: PathBuf::from(name), cmd: cmd.into(), running, started, created, exclusive, kind: "run".into(),
+            locks: locks.iter().map(|s| s.to_string()).collect(), ..Default::default()
+        };
+        let usual: HashMap<String, u64> = [("build", 600), ("test", 120), ("game", 900)].iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        let tickets = vec![
+            // Running for 4 of its usual 10 minutes, in folder a.
+            t("run", "build", true, now - 240_000, now - 300_000, false, &["a"]),
+            // Same folder: waits for it (6 min). Another folder: starts now.
+            t("same", "test", false, 0, now - 200_000, false, &["a"]),
+            t("other", "test", false, 0, now - 100_000, false, &["b"]),
+            // Exclusive: waits until everything before it is done, then holds the machine 15 min.
+            t("excl", "game", false, 0, now - 50_000, true, &["c"]),
+            // Behind it: after the exclusive run. Unknown command: no estimate.
+            t("after", "test", false, 0, now - 40_000, false, &["d"]),
+            t("unknown", "mystery", false, 0, now - 30_000, false, &["e"]),
+        ];
+        let f = forecast(&tickets, 3, &usual, false, now);
+        assert_eq!(f[&PathBuf::from("run")].1, Some(now + 360_000));
+        assert_eq!(f[&PathBuf::from("same")].0, Some(now + 360_000));
+        // In line order, "other" cannot start before "same" does.
+        assert_eq!(f[&PathBuf::from("other")].0, Some(now + 360_000));
+        assert_eq!(f[&PathBuf::from("excl")].0, Some(now + 480_000));
+        assert_eq!(f[&PathBuf::from("after")].0, Some(now + 480_000 + 900_000));
+        assert_eq!(f[&PathBuf::from("unknown")], (Some(now + 1_380_000), None));
     }
 
     #[test]
