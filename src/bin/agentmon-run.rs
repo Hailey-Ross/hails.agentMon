@@ -116,6 +116,26 @@ fn norm(p: &std::path::Path) -> String {
     out.display().to_string().replace('/', "\\").trim_end_matches('\\').to_lowercase()
 }
 
+/// A command line's words: split on spaces, except inside double quotes (which are dropped).
+fn words_of(line: &str) -> Vec<String> {
+    let (mut out, mut cur, mut quoted) = (Vec::new(), String::new(), false);
+    for c in line.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            c if c.is_whitespace() && !quoted => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 /// What a command could collide on, as locks. A cargo build: the folder it builds into (`--target-dir`,
 /// CARGO_TARGET_DIR, else its workspace's `target`), so builds into different folders run side by side. An MSBuild
 /// or dotnet build: its project folder (obj and bin live there). Anything else (a script, a hold): its git repo (or
@@ -124,7 +144,10 @@ fn auto_locks(cmd: &[String], cwd: &str, target_env: Option<String>) -> Vec<Stri
     use std::path::{Path, PathBuf};
     let base = Path::new(cwd);
     let abs = |s: &str| -> PathBuf { let p = Path::new(s.trim_matches('"')); if p.is_absolute() { p.to_path_buf() } else { base.join(p) } };
-    let words: Vec<&str> = cmd.iter().flat_map(|c| c.split_whitespace()).collect();
+    // Each argument as given (a path may hold spaces), then the words of any argument that is a whole command line
+    // itself (cmd /c "...", powershell -Command "..."), split on spaces outside quotes.
+    let split: Vec<String> = cmd.iter().filter(|c| c.contains(char::is_whitespace)).flat_map(|c| words_of(c)).collect();
+    let words: Vec<&str> = cmd.iter().map(String::as_str).chain(split.iter().map(String::as_str)).collect();
     let tool = |w: &str| Path::new(w.trim_matches('"')).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
     let flag = |name: &str| -> Option<&str> {
         words.iter().enumerate().find_map(|(i, w)| {
@@ -567,7 +590,8 @@ fn main() -> ExitCode {
                 break;
             }
             eprintln!("agentmon-run: [{}/{}] {c}", n + 1, cmd.len());
-            let code = exit_of(Command::new("cmd").args(["/C", c]).status(), c);
+            // As typed: cmd reads its own command line, so the usual argument quoting (\") would reach the command.
+            let code = exit_of(std::os::windows::process::CommandExt::raw_arg(Command::new("cmd").arg("/C"), c).status(), c);
             if code != 0 {
                 if first_fail == 0 {
                     first_fail = code;
@@ -627,6 +651,11 @@ mod tests {
         let other = format!("out:{}", norm(&root.join("t2")));
         assert_eq!(auto_locks(&s(&["cargo", "build", "--target-dir", "..\\..\\..\\t2"]), &a, None), vec![other.clone()]);
         assert_eq!(auto_locks(&s(&["cargo", "build"]), &a, Some(root.join("t2").display().to_string())), vec![other]);
+        // A folder with a space stays whole: as its own argument, and quoted inside one command string.
+        let spaced = "out:k:\\vs-code output\\vi\\port-launcher-rs".to_string();
+        assert_eq!(auto_locks(&s(&["cargo", "test", "-j", "4", "--target-dir", "K:/VS-Code Output/VI/port-launcher-rs"]), &a, None), vec![spaced.clone()]);
+        assert_eq!(auto_locks(&s(&["cargo", "test", "--target-dir=K:/VS-Code Output/VI/port-launcher-rs"]), &a, None), vec![spaced.clone()]);
+        assert_eq!(auto_locks(&s(&["cmd", "/c", "cargo test --target-dir \"K:/VS-Code Output/VI/port-launcher-rs\""]), &a, None), vec![spaced]);
         // A script in the workspace locks the folder and the cargo output it would use, so it never runs beside a build there.
         let script = auto_locks(&s(&["pwsh", "-File", "test.ps1"]), &ws.display().to_string(), None);
         assert!(script.contains(&out), "{script:?}");
