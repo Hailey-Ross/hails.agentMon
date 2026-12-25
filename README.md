@@ -60,8 +60,9 @@ agentmon-run --session "my-project build" -- cargo build --release
 ```
 
 It waits its turn (first come, first served; one heavy job at a time by default), then runs the command with your
-console and exits with its
-exit code. `--wait-max <minutes>` gives up after a while.
+console and exits with its exit code. An entry that waits only because a running job holds one of its locks lets later
+entries start first, unless it shares a lock with them, so one busy repo does not hold up the whole
+line. Starts are at least 10 s apart (`"rampSecs"`). `--wait-max <minutes>` gives up after a while.
 
 Taking turns for a whole series of steps, so nothing slips in between them:
 
@@ -84,7 +85,9 @@ agentmon-run checkin --session me                          # check in: shows on 
 **Sharing the machine.** When two jobs run at once (two slots, `"maxSlots": 2`), both drop to Low priority, along with
 everything they start, so neither slows the PC down; when one ends, the other gets its own priority back. A second job
 starts whenever a slot is free and memory allows, whatever the CPU load. `--exclusive` takes every slot: it waits until
-nothing else runs, and nothing starts beside it. Use it only for a test that needs a quiet machine (timing,
+nothing else runs, and nothing starts beside it. While it waits for the running jobs to finish, a job behind it may use a free
+slot only if its usual run time (from past runs) ends before theirs, with a quarter to spare, so the exclusive run does
+not start later. Use it only for a test that needs a quiet machine (timing,
 benchmarks) or one that launches a game, never just to be safe.
 
 A hold belongs to the Claude Code session that took it (or the terminal, outside Claude Code) and to its
@@ -140,6 +143,21 @@ Settings (optional) go in `%LOCALAPPDATA%\agentMon\gate.json`, for example
 `minFreeGb` is free; `maxCpu` only decides when a build started outside the gate is paused). `"games"` are heavy apps that agents run (a game build under
 test): they take a slot like a build and are never paused. `"play"` are games you play, for game mode.
 
+## Crash reports and usage counts
+
+Nothing is sent unless you say so, and builds you make yourself never send anything.
+
+- **Crash reports:** if agentMon or `agentmon-run` crashes, the widget shows the report on its next start, exactly as
+  it would be sent, and asks: Send, Always send, or Don't send. The report holds the error, where it happened, the
+  last lines of the gate log and the app version. Tokens, keys and passwords are taken out first. Turn "Always send
+  crash reports" off again in the right-click menu.
+- **Usage counts:** off until you turn on "Share usage counts" in the right-click menu. Then, once a week, agentMon
+  sends how often a few things happened: widget starts and updates, page opens, gate jobs, holds, batches,
+  check-ins, failed and canceled jobs, and minutes spent waiting, sharing slots and in game mode. Numbers only.
+  Turning it off drops what was counted.
+- Reports go to `submit.hails.app`, signed with a key this install makes the first time (kept encrypted for your
+  Windows account in `%LOCALAPPDATA%\agentMon`). They are kept for 90 days.
+
 ## Install
 
 Needs Windows 10 or 11 with the Microsoft Edge WebView2 Runtime (part of Windows 11), Rust (stable, MSVC) and the
@@ -166,6 +184,7 @@ the gate tool inside the widget (a plain `cargo build` leaves it out).
 - `src/gate.rs`, `src/bin/agentmon-run.rs`: the build gate.
 - `src/gpu.rs`: GPU load and video memory for the queue gauges (Windows performance counters, no extra library).
 - `src/focus.rs`: bring a session's window to the front. `src/update.rs`: self-update from releases.
+- `src/crash.rs`, `src/report.rs`: crash files, and crash reports and usage counts with your consent.
 - `build.rs`: draws the app icon in code (tiny-skia) at every Windows size and embeds it in the exe.
 - `index.html`, `board.js`, `board.css`, `fonts/`: the hive UI, built into the exe.
 

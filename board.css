@@ -332,6 +332,20 @@ html.app .topbar { user-select: none; background: color-mix(in oklab, var(--bg) 
 .toast button { flex: none; height: 30px; padding: 0 12px; border-radius: 9px; background: var(--honey); color: var(--honey-ink); font-weight: 700; }
 @media (min-width: 821px) { .toast { bottom: 24px; } }
 
+/* After a crash: what would be sent, and the question */
+.crash { position: fixed; inset: 0; z-index: 110; display: grid; place-items: center; padding: 16px; background: rgba(0, 0, 0, 0.45); }
+.crash-card { width: min(560px, 100%); max-height: calc(100vh - 32px); display: flex; flex-direction: column; gap: 10px; padding: 16px; border-radius: 16px;
+  background: var(--surface); border: 1px solid var(--line-hi); box-shadow: 0 18px 40px -14px rgba(0, 0, 0, 0.55); color: var(--fg); font-size: 13px; }
+.crash-card h2 { margin: 0; font-size: 16px; }
+.crash-card p { margin: 0; color: var(--fg-2); }
+.crash-sum { font: 600 12px var(--font-mono); overflow-wrap: anywhere; }
+.crash-log { flex: 1; min-height: 80px; margin: 0; padding: 10px; overflow: auto; border-radius: 10px; background: color-mix(in oklab, var(--fg) 6%, transparent);
+  font: 11px/1.45 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.crash-acts { display: flex; justify-content: flex-end; gap: 8px; }
+.crash-acts button { height: 32px; padding: 0 12px; border-radius: 9px; border: 1px solid var(--line-hi); color: var(--fg); }
+.crash-acts button.go { background: var(--honey); color: var(--honey-ink); border-color: transparent; font-weight: 700; }
+.crash-acts button:disabled { opacity: 0.5; }
+
 /* Right-click menu (widget) */
 .ctx { position: fixed; z-index: 100; min-width: 230px; padding: 6px; border-radius: 16px; background: color-mix(in oklab, var(--surface) 96%, transparent);
   border: 1px solid var(--line-hi); box-shadow: 0 18px 40px -14px rgba(0, 0, 0, 0.55); font-size: 13px; user-select: none; }

@@ -1349,6 +1349,7 @@
         const nd = $('detail');
         if (nd && nd === det) nd.scrollTop = keep;
       }
+      if (v !== shownView) { const c = { home: 'hive', queue: 'queue', sessions: 'agents' }[v]; if (c) post('count:widget.page.' + c); }
       shownView = v;
       chrome(st, v);
       const hero = $('hero');
@@ -1426,6 +1427,28 @@
     if (!action) toastTimer = setTimeout(() => t.classList.remove('show'), 4200);
   }
   window.agentMonFocused = (ok) => { if (!ok) toast("Couldn't find that session's window"); };
+  // After a crash: show exactly what would be sent and ask (the app keeps nothing else back).
+  const reports = window.AGENTMON_REPORTS || {};
+  window.agentMonCrash = (c) => {
+    let box = $('crash');
+    if (!c) { if (box) box.remove(); return; }
+    if (!box) { box = document.createElement('div'); box.id = 'crash'; box.className = 'crash'; document.body.appendChild(box); }
+    box.innerHTML = `<div class="crash-card" role="dialog" aria-labelledby="crash-h">
+      <h2 id="crash-h">agentMon crashed last time</h2>
+      <p>Send this report to Hails so the bug can be fixed? This is everything it holds. Tokens and keys are taken out.</p>
+      <div class="crash-sum">${esc(c.summary)}</div>
+      <pre class="crash-log">${esc(c.log)}</pre>
+      <div class="crash-acts"><button data-a="crash-drop">Don't send</button><button data-a="crash-always">Always send</button><button class="go" data-a="crash-send">Send</button></div>
+    </div>`;
+    box.onclick = (e) => {
+      const b = e.target.closest('button[data-a]');
+      if (!b) return;
+      if (b.dataset.a === 'crash-always') reports.always = true;
+      box.querySelectorAll('button').forEach((x) => { x.disabled = true; });
+      if (b.dataset.a !== 'crash-drop') toast('Sending the crash report');
+      post(b.dataset.a + ':' + c.id);
+    };
+  };
   let staged = '';
   window.agentMonUpdate = (text, isStaged) => {
     if (isStaged) { staged = text; toast(`agentMon ${text} is ready`, { label: 'Restart to update', run: () => post('update-now') }); } else toast(text);
@@ -1516,6 +1539,9 @@
         item('resize', 'Resize by dragging', { hint: 'or the corner grip' }) +
         '<hr><div class="ctx-h">Theme</div>' +
         ['auto', 'light', 'dark'].map((t) => item('theme:' + t, t[0].toUpperCase() + t.slice(1), { check: true, on: theme === t })).join('') +
+        (reports.canSend ? '<hr><div class="ctx-h">Reports to Hails</div>' +
+          item('rep-always', 'Always send crash reports', { check: true, on: reports.always }) +
+          item('rep-usage', 'Share usage counts', { check: true, on: reports.usage, hint: 'weekly, counts only' }) : '') +
         '<hr>' + item('refresh', 'Refresh now') +
         (staged ? item('update-now', 'Restart to update', { hint: esc(staged) }) : item('update-check', 'Check for updates', { hint: esc(window.AGENTMON_VERSION || '') })) +
         item('min', 'Minimize') + item('close', 'Close agentMon');
@@ -1540,6 +1566,8 @@
       else if (act.startsWith('theme:')) { localStorage.setItem('am-theme', act.slice(6)); applyTheme(); }
       else if (act === 'refresh') { post('refresh'); toast('Refreshing'); }
       else if (act === 'update-check') { post('update-check'); toast('Checking for updates'); }
+      else if (act === 'rep-always') { reports.always = !reports.always; post('reports-always:' + (reports.always ? 1 : 0)); toast(reports.always ? 'Crash reports will be sent without asking' : 'agentMon will ask before sending a crash report'); }
+      else if (act === 'rep-usage') { reports.usage = !reports.usage; post('reports-usage:' + (reports.usage ? 1 : 0)); toast(reports.usage ? 'Usage counts on: sent once a week, numbers only' : 'Usage counts off'); }
       else post(act);
     });
   }

@@ -1,7 +1,8 @@
 //! The build gate: keeps heavy work (builds, tests, games) from piling up on the machine.
 //!
 //! - `agentmon-run -- <command>` takes a ticket in the queue folder, waits until the gate admits it (first come,
-//!   first served; a slot free; memory to spare), then runs the command.
+//!   first served, except that an entry waiting only on a lock a running job holds lets later ones past; a slot
+//!   free; memory to spare), then runs the command.
 //! - Heavy work started any other way still counts against the slots. While the widget runs it pauses such a
 //!   build (suspends it) when the machine is full, and resumes it when a slot frees, when the widget closes, or
 //!   on the widget's next start. Games are never paused.
@@ -44,6 +45,29 @@ pub fn dir() -> PathBuf {
     base.join("agentMon")
 }
 
+/// The user's report choices (crash "always send", usage on / off), written by the widget.
+pub fn reports_file() -> PathBuf {
+    dir().join("reports.json")
+}
+
+pub fn usage_file() -> PathBuf {
+    dir().join("usage.log")
+}
+
+/// Adds to a usage counter, only while the user has usage counts turned on (`*_minutes` counters take seconds).
+pub fn count(name: &str, n: u64) {
+    use std::io::Write;
+    if n == 0 {
+        return;
+    }
+    let on = std::fs::read(reports_file()).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).is_some_and(|v| v["usage"].as_bool() == Some(true));
+    if on {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(usage_file()) {
+            let _ = f.write_all(format!("{name} {n}\n").as_bytes());
+        }
+    }
+}
+
 /// Settings, with defaults; gate.json may override any of them.
 pub struct Config {
     /// Build tools: count as heavy and may be paused when started outside the gate.
@@ -76,7 +100,7 @@ impl Config {
             min_free_gb: v["minFreeGb"].as_f64().unwrap_or(6.0),
             // One heavy job at a time unless gate.json says otherwise: a number, or "auto" to scale with the machine.
             max_slots: if v["maxSlots"] == "auto" { None } else { Some(v["maxSlots"].as_u64().unwrap_or(1).max(1) as usize) },
-            ramp_secs: v["rampSecs"].as_u64().unwrap_or(30),
+            ramp_secs: v["rampSecs"].as_u64().unwrap_or(10),
             pause_outsiders: v["pauseOutsiders"].as_bool().unwrap_or(true),
             play: list("play", &[]),
         }
@@ -300,47 +324,97 @@ pub fn durations() -> HashMap<String, u64> {
 /// allow. None where a command has no history, or waits on one that has none.
 #[allow(dead_code)]
 pub fn forecast(tickets: &[Ticket], slots: usize, usual: &HashMap<String, u64>, gaming: bool, now: u64) -> HashMap<PathBuf, (Option<u64>, Option<u64>)> {
-    let took = |t: &Ticket| usual.get(&duration_key(&t.cmd)).map(|s| s * 1000);
+    let took = |t: &Ticket| usual_ms(t, usual);
     let mut out = HashMap::new();
-    // (end, locks, exclusive) of what runs or is planned.
-    let mut busy: Vec<(Option<u64>, &[String], bool)> = Vec::new();
-    for t in tickets.iter().filter(|t| t.running) {
-        let end = if t.kind == "hold" && t.expires > 0 { Some(t.expires) } else { took(t).map(|d| (t.started + d).max(now + 60_000)) };
+    // (start, end, locks, exclusive) of what runs or is planned.
+    let mut busy: Vec<(u64, Option<u64>, &[String], bool)> = Vec::new();
+    let running: Vec<&Ticket> = tickets.iter().filter(|t| t.running).collect();
+    for t in &running {
+        let end = running_end(t, usual, now);
         out.insert(t.path.clone(), (Some(t.started), end));
-        busy.push((end, &t.locks, t.exclusive));
+        busy.push((t.started, end, &t.locks, t.exclusive));
     }
+    let drain = drain_end(&running, usual, now);
     let mut line: Vec<&Ticket> = tickets.iter().filter(|t| !t.running && !parked(t, gaming)).collect();
     line.sort_by_key(|t| (t.created, t.pid));
-    let mut prev = now;
+    // (entry, planned start, whether it first waits only on a lock), in line order.
+    let mut planned: Vec<(&Ticket, Option<u64>, bool)> = Vec::new();
     for t in line {
-        let mut at = Some(prev);
+        let fits = !t.exclusive && fits_before(took(t), drain, now);
+        // Not before the entries ahead that hold it up (see holds_up); unknown if one of those is unknown.
+        let mut at = Some(now);
+        for (a, s, lock_wait) in &planned {
+            let holds = if a.exclusive { !fits } else { a.locks.iter().any(|l| t.locks.contains(l)) || !lock_wait };
+            if holds {
+                at = match (at, s) {
+                    (Some(x), Some(y)) => Some(x.max(*y)),
+                    _ => None,
+                };
+            }
+        }
+        let mut lock_wait = false;
+        let mut first = true;
         while let Some(s) = at {
-            let active: Vec<&(Option<u64>, &[String], bool)> = busy.iter().filter(|b| b.0.is_none_or(|e| e > s)).collect();
-            let blocked = active.iter().any(|b| b.2)
-                || (t.exclusive && !active.is_empty())
-                || active.iter().any(|b| b.1.iter().any(|l| t.locks.contains(l)))
-                || active.len() >= slots;
-            if !blocked {
+            // Whatever overlaps this entry's whole run (just its start when its length is unknown).
+            let until = s + took(t).unwrap_or(1);
+            let overlap: Vec<&(u64, Option<u64>, &[String], bool)> = busy.iter().filter(|b| b.0 < until && b.1.is_none_or(|e| e > s)).collect();
+            let by_lock = overlap.iter().any(|b| b.2.iter().any(|l| t.locks.contains(l)));
+            let by_other = overlap.iter().any(|b| b.3) || (t.exclusive && !overlap.is_empty()) || overlap.len() >= slots;
+            if first {
+                lock_wait = by_lock && !by_other;
+                first = false;
+            }
+            if !by_lock && !by_other {
                 break;
             }
             // The next time something ends; unknown if what blocks has no estimate.
-            at = if active.iter().any(|b| b.0.is_none()) { None } else { active.iter().filter_map(|b| b.0).min() };
+            at = if overlap.iter().any(|b| b.1.is_none()) { None } else { overlap.iter().filter_map(|b| b.1).filter(|e| *e > s).min() };
         }
         let end = at.and_then(|s| took(t).map(|d| s + d));
         out.insert(t.path.clone(), (at, end));
-        busy.push((end, &t.locks, t.exclusive));
-        match at {
-            Some(s) => prev = s,
-            None => {
-                // Everything behind an unknown start is unknown too.
-                prev = u64::MAX;
-            }
+        if let Some(s) = at {
+            busy.push((s, end, &t.locks, t.exclusive));
         }
-        if prev == u64::MAX {
-            break;
-        }
+        planned.push((t, at, lock_wait));
     }
     out
+}
+
+/// A command's usual run time in ms, if it has run before.
+pub fn usual_ms(t: &Ticket, usual: &HashMap<String, u64>) -> Option<u64> {
+    usual.get(&duration_key(&t.cmd)).map(|s| s * 1000)
+}
+
+/// When a running entry should end: a hold at its expiry, a run after its usual time (at least a minute from now).
+fn running_end(t: &Ticket, usual: &HashMap<String, u64>, now: u64) -> Option<u64> {
+    if t.kind == "hold" && t.expires > 0 { Some(t.expires) } else { usual_ms(t, usual).map(|d| (t.started + d).max(now + 60_000)) }
+}
+
+/// When everything running now should be done (what an exclusive entry waits for); None if nothing runs or one
+/// running entry has no estimate.
+#[allow(dead_code)]
+pub fn drain_end(running: &[&Ticket], usual: &HashMap<String, u64>, now: u64) -> Option<u64> {
+    let ends: Option<Vec<u64>> = running.iter().map(|t| running_end(t, usual, now)).collect();
+    ends?.into_iter().max()
+}
+
+/// Whether a job of `took` ms, started now, should end (with a quarter to spare) before the machine drains, so it
+/// can use a free slot while an exclusive entry waits without making that entry start later.
+#[allow(dead_code)]
+pub fn fits_before(took: Option<u64>, drain: Option<u64>, now: u64) -> bool {
+    matches!((took, drain), (Some(d), Some(e)) if now + d + d / 4 <= e)
+}
+
+/// Whether `ahead` (earlier in line) keeps `me` from starting first. An entry that waits only because a running job
+/// holds one of its locks lets later entries past, unless it shares a lock with `me` (jobs on one resource keep their
+/// order). An exclusive entry waiting for the machine to drain lets past only jobs that `fit` (fits_before), so it
+/// never starts later because of them.
+#[allow(dead_code)]
+pub fn holds_up(ahead: &Ticket, me: &Ticket, running: &[&Ticket], fits: bool) -> bool {
+    if ahead.exclusive {
+        return !fits;
+    }
+    ahead.locks.iter().any(|l| me.locks.contains(l)) || !running.iter().any(|r| r.locks.iter().any(|l| ahead.locks.contains(l)))
 }
 
 /// One line in %LOCALAPPDATA%\agentMon\gate.log (kept under 256 KB, one older file): who removed a ticket and why.
@@ -462,7 +536,7 @@ pub fn outsiders(procs: &[Proc], cfg: &Config, runners: &HashSet<u32>) -> Vec<Ou
     let heavy = |p: &Proc| matches(&p.exe, &cfg.builds) || matches(&p.exe, &cfg.games);
     let mut out = Vec::new();
     'next: for p in procs {
-        if !heavy(p) || left_behind_node(p, &by, || crate::live::cmdline(p.pid)) {
+        if !heavy(p) || left_behind_node(p, &by, || crate::live::cmdline(p.pid)) || go_tool(p) {
             continue;
         }
         // Skip it when an ancestor is heavy (it is part of that job) or a gated runner (it is that job).
@@ -486,6 +560,27 @@ pub fn outsiders(procs: &[Proc], cfg: &Config, runners: &HashSet<u32>) -> Vec<Ou
     }
     out.sort_by_key(|o| o.started);
     out
+}
+
+/// Go's own linker (`<go>\pkg\tool\<os_arch>\link.exe`), not MSVC's: `go list` (gopls, editors) runs it for a
+/// moment to read its version. Pausing it hangs the language server, and real Go builds are not gated anyway.
+fn go_tool(p: &Proc) -> bool {
+    thread_local! {
+        // By (pid, start time), so a reused pid is looked up again.
+        static SEEN: std::cell::RefCell<HashMap<(u32, Option<u64>), bool>> = std::cell::RefCell::new(HashMap::new());
+    }
+    p.exe == "link.exe"
+        && SEEN.with(|s| {
+            let mut s = s.borrow_mut();
+            if s.len() > 512 {
+                s.clear();
+            }
+            *s.entry((p.pid, started_ms(p.pid))).or_insert_with(|| image_path(p.pid).is_some_and(|x| is_go_tool(&x)))
+        })
+}
+
+fn is_go_tool(path: &str) -> bool {
+    path.to_ascii_lowercase().replace('/', "\\").contains("\\pkg\\tool\\")
 }
 
 /// An MSBuild node that node reuse kept alive after the build that started it ended. It idles until a new build
@@ -721,13 +816,15 @@ pub struct Keeper {
     lowered: HashMap<u32, u32>,
     /// The game last published in gaming.json.
     gaming: Option<String>,
+    /// Usage counts: milliseconds of game mode and of shared slots not yet written, and the last tick.
+    usage: (u64, u64, u64),
 }
 
 impl Keeper {
     pub fn new() -> Self {
         resume_leftovers();
         Keeper { cfg: Config::load(), cfg_read: now_ms(), cpu: CpuMeter::default(), paused: HashMap::new(), released: HashSet::new(),
-            games_seen: HashMap::new(), lowered: HashMap::new(), gaming: None }
+            games_seen: HashMap::new(), lowered: HashMap::new(), gaming: None, usage: (0, 0, now_ms()) }
     }
 
     /// Resume everything this keeper paused and give lowered jobs their priority back (the widget is closing).
@@ -787,6 +884,7 @@ impl Keeper {
         let running: Vec<&Ticket> = tickets.iter().filter(|t| t.running).collect();
         let outs: Vec<&Outsider> = outs.iter().filter(|o| !o.game && !self.paused.contains_key(&o.pid)).collect();
         let shared = running.len() + outs.len() >= 2;
+        self.tally(game.is_some(), shared);
         let mut roots: Vec<u32> = Vec::new();
         if game.is_some() || shared {
             for t in &running {
@@ -824,6 +922,25 @@ impl Keeper {
             _ => {}
         }
         game
+    }
+
+    /// Time in game mode and with shared slots, added to the usage counts about once a minute.
+    fn tally(&mut self, gaming: bool, shared: bool) {
+        let now = now_ms();
+        let step = now.saturating_sub(self.usage.2).min(10_000);
+        self.usage.2 = now;
+        if gaming {
+            self.usage.0 += step;
+        }
+        if shared {
+            self.usage.1 += step;
+        }
+        if self.usage.0 + self.usage.1 >= 60_000 || (!gaming && !shared && self.usage.0 + self.usage.1 >= 1000) {
+            count("gate.game_minutes", self.usage.0 / 1000);
+            count("gate.shared_minutes", self.usage.1 / 1000);
+            self.usage.0 %= 1000;
+            self.usage.1 %= 1000;
+        }
     }
 
     /// The user stopped a build started outside the gate: a build tool's whole tree, never a game.
@@ -1025,18 +1142,61 @@ mod tests {
             t("other", "test", false, 0, now - 100_000, false, &["b"]),
             // Exclusive: waits until everything before it is done, then holds the machine 15 min.
             t("excl", "game", false, 0, now - 50_000, true, &["c"]),
-            // Behind it: after the exclusive run. Unknown command: no estimate.
+            // Behind it: short enough to finish before the build does, so it runs while the exclusive one waits.
+            // Unknown command: after the exclusive run, no estimate.
             t("after", "test", false, 0, now - 40_000, false, &["d"]),
             t("unknown", "mystery", false, 0, now - 30_000, false, &["e"]),
         ];
         let f = forecast(&tickets, 3, &usual, false, now);
         assert_eq!(f[&PathBuf::from("run")].1, Some(now + 360_000));
         assert_eq!(f[&PathBuf::from("same")].0, Some(now + 360_000));
-        // In line order, "other" cannot start before "same" does.
-        assert_eq!(f[&PathBuf::from("other")].0, Some(now + 360_000));
+        // "same" waits only on its lock, so "other" goes past it and starts now.
+        assert_eq!(f[&PathBuf::from("other")].0, Some(now));
         assert_eq!(f[&PathBuf::from("excl")].0, Some(now + 480_000));
-        assert_eq!(f[&PathBuf::from("after")].0, Some(now + 480_000 + 900_000));
+        assert_eq!(f[&PathBuf::from("after")].0, Some(now));
         assert_eq!(f[&PathBuf::from("unknown")], (Some(now + 1_380_000), None));
+    }
+
+    #[test]
+    fn gos_linker_is_not_an_outside_build() {
+        assert!(is_go_tool(r"C:\Users\x\go\pkg\mod\golang.org\toolchain@v0.0.1-go1.26.5.windows-amd64\pkg\tool\windows_amd64\link.exe"));
+        assert!(is_go_tool(r"C:\Program Files\Go\pkg\tool\windows_amd64\link.exe"));
+        assert!(!is_go_tool(r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\bin\Hostx64\x64\link.exe"));
+    }
+
+    #[test]
+    fn entries_go_past_one_that_waits_on_a_lock() {
+        let t = |name: &str, running: bool, exclusive: bool, locks: &[&str]| Ticket {
+            path: PathBuf::from(name), running, exclusive, locks: locks.iter().map(|s| s.to_string()).collect(), ..Default::default()
+        };
+        let run = t("run", true, false, &["repo-a"]);
+        let running = [&run];
+        let me = t("me", false, false, &["repo-b"]);
+        // Waiting on repo-a, which a running job holds: me goes past it.
+        assert!(!holds_up(&t("a", false, false, &["repo-a"]), &me, &running, false));
+        // Waiting for a slot, not a lock: it keeps its place.
+        assert!(holds_up(&t("c", false, false, &["repo-c"]), &me, &running, false));
+        // An exclusive entry is not passed by a job that does not fit before the drain, nor one that shares a lock.
+        assert!(holds_up(&t("x", false, true, &["repo-a"]), &me, &running, false));
+        assert!(holds_up(&t("ab", false, false, &["repo-a", "repo-b"]), &me, &running, false));
+        // A job that fits before the machine drains goes past a waiting exclusive entry.
+        assert!(!holds_up(&t("x", false, true, &["repo-a"]), &me, &running, true));
+    }
+
+    #[test]
+    fn only_jobs_that_end_before_the_drain_go_past_an_exclusive_entry() {
+        let now = 1_000_000_000u64;
+        let usual: HashMap<String, u64> = [("build", 600), ("test", 60)].iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        let running = Ticket { path: PathBuf::from("r"), cmd: "build".into(), running: true, started: now - 300_000, kind: "run".into(), ..Default::default() };
+        // The build should end in 5 minutes.
+        let drain = drain_end(&[&running], &usual, now);
+        assert_eq!(drain, Some(now + 300_000));
+        assert!(fits_before(Some(60_000), drain, now));
+        assert!(!fits_before(Some(280_000), drain, now), "needs a quarter to spare");
+        assert!(!fits_before(None, drain, now), "no history, no guess");
+        assert!(!fits_before(Some(60_000), None, now), "nothing running: the exclusive entry starts");
+        let unknown = Ticket { cmd: "mystery".into(), running: true, started: now, kind: "run".into(), ..Default::default() };
+        assert_eq!(drain_end(&[&running, &unknown], &usual, now), None);
     }
 
     #[test]
@@ -1110,9 +1270,17 @@ mod tests {
         use std::os::windows::process::CommandExt;
         let mut child = std::process::Command::new("cmd").args(["/C", "ping -n 30 127.0.0.1 >nul"]).creation_flags(0x0800_0000).spawn().unwrap();
         let root = child.id();
-        std::thread::sleep(std::time::Duration::from_millis(800));
-        let procs = crate::live::processes();
-        let kids = descendants(root, &procs);
+        // Wait for ping to start (slower while other tests run beside this one).
+        let mut tries = 0;
+        let (procs, kids) = loop {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let procs = crate::live::processes();
+            let kids = descendants(root, &procs);
+            tries += 1;
+            if tries >= 40 || kids.iter().any(|k| procs.iter().any(|p| p.pid == *k && p.exe == "ping.exe")) {
+                break (procs, kids);
+            }
+        };
         assert!(kids.iter().any(|k| procs.iter().any(|p| p.pid == *k && p.exe == "ping.exe")), "{kids:?}");
         terminate(&kids);
         terminate(&[root]);

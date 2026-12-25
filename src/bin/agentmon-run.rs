@@ -27,6 +27,8 @@
 //! (a queued entry taken out of the line, or a running one stopped): do not start it again on your own.
 #![allow(dead_code)]
 
+#[path = "../crash.rs"]
+mod crash;
 #[path = "../gate.rs"]
 mod gate;
 #[path = "../gpu.rs"]
@@ -211,6 +213,7 @@ fn still_mine(t: &Ticket) -> bool {
 }
 
 fn canceled() -> ExitCode {
+    gate::count("gate.jobs.canceled", 1);
     eprintln!("agentmon-run: canceled by the user from the agentMon widget (exit 4); do not start it again on your own");
     ExitCode::from(CANCELED)
 }
@@ -237,8 +240,12 @@ fn wait_turn(ticket: &mut Ticket, opts: &Opts) -> Result<(), u8> {
         let jobs = tickets.iter().filter(|t| t.running).count() + outs.iter().filter(|o| !paused.contains(&o.pid)).count();
         // During a game, --after-game entries keep their place without holding up the line behind them.
         let game = gate::gaming_now();
-        let ahead = tickets.iter().filter(|t| !t.running && !gate::parked(t, game.is_some()) && (t.created, t.pid) < (ticket.created, ticket.pid)).count();
+        let running: Vec<&Ticket> = tickets.iter().filter(|t| t.running).collect();
         let now = gate::now_ms();
+        // A short job may use a free slot while an exclusive entry waits for the running ones to finish.
+        let usual = gate::durations();
+        let fits = !ticket.exclusive && gate::fits_before(gate::usual_ms(ticket, &usual), gate::drain_end(&running, &usual, now), now);
+        let ahead = tickets.iter().filter(|t| !t.running && !gate::parked(t, game.is_some()) && (t.created, t.pid) < (ticket.created, ticket.pid) && gate::holds_up(t, ticket, &running, fits)).count();
         if let Some(g) = game.as_deref().filter(|_| ticket.after_game) {
             let note = format!("waiting for {g} to end; keeps its place and takes the next free slot after the game");
             if note != last_note || last_print.elapsed() > Duration::from_secs(300) {
@@ -275,6 +282,13 @@ fn wait_turn(ticket: &mut Ticket, opts: &Opts) -> Result<(), u8> {
                 let _ = std::fs::write(gate::last_admit_file(), now.to_string());
                 let _ = std::fs::remove_file(&lock_path);
                 gate::log(&format!("started {} ({}{} \"{}\") after {} s in line", gate::ticket_id(ticket), ticket.kind, if ticket.exclusive { ", exclusive" } else { "" }, ticket.session, now.saturating_sub(ticket.created) / 1000));
+                let kind = match ticket.kind.as_str() { "hold" => "gate.holds", "batch" => "gate.batches", _ => "gate.jobs" };
+                for (name, on) in [(kind, true), ("gate.jobs.exclusive", ticket.exclusive), ("gate.jobs.after_game", ticket.after_game)] {
+                    if on {
+                        gate::count(name, 1);
+                    }
+                }
+                gate::count("gate.wait_minutes", now.saturating_sub(ticket.created) / 1000);
                 if began.elapsed() > Duration::from_secs(2) {
                     eprintln!("agentmon-run: slot free after {} s", began.elapsed().as_secs());
                 }
@@ -296,7 +310,7 @@ fn wait_turn(ticket: &mut Ticket, opts: &Opts) -> Result<(), u8> {
         if let Some((Some(s), _)) = plan.get(&ticket.path) {
             note += &format!("; starts in {} (estimate from past runs)", about(s.saturating_sub(now)));
         }
-        // Heads-up: an exclusive run is next, so nothing else starts until it is done.
+        // Heads-up: an exclusive run is next; only jobs that finish before the machine drains start before it.
         let mut line: Vec<&Ticket> = tickets.iter().filter(|t| !t.running && !gate::parked(t, game.is_some())).collect();
         line.sort_by_key(|t| (t.created, t.pid));
         if let Some(x) = line.first().filter(|x| x.exclusive && x.path != ticket.path) {
@@ -338,7 +352,8 @@ agentMon build gate: how agents use it (agentmon-run guide prints this; it alway
   run side by side. For parallel builds of one repo, give each its own output folder (a worktree, --target-dir).
   --lock NAME adds a shared resource (a device, a port, a test database); --lock none only for a job that is
   safe beside anything.
-- --exclusive takes every slot: it waits for an empty machine and nothing starts beside it. Only for a test that
+- --exclusive takes every slot: it waits for an empty machine and nothing starts beside it (while it waits, only jobs
+  known to finish before the running ones may use a free slot). Only for a test that
   needs a quiet machine (timing, benchmarks) or that launches a game. Never just because it seems safer.
 - --after-game: work that must not run while the user plays; it keeps its place and goes when the game ends.
 - Holds, for a series that must not be split: agentmon-run hold --session NAME --for 45m, run the steps with
@@ -364,6 +379,7 @@ fn exit_of(s: std::io::Result<std::process::ExitStatus>, what: &str) -> u8 {
 }
 
 fn main() -> ExitCode {
+    crash::install("agentmon-run");
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mode = match args.first().map(String::as_str) {
         Some("hold" | "release" | "batch" | "status" | "guide" | "checkin") => args.remove(0),
@@ -432,6 +448,7 @@ fn main() -> ExitCode {
                 eprintln!("agentmon-run: checkin needs --session \"<your kitten session name>\"");
                 return ExitCode::from(2);
             }
+            gate::count("gate.checkins", 1);
             let first = !seen.contains_key(&o.session);
             seen.insert(o.session.clone(), now.into());
             let _ = std::fs::write(&path, serde_json::Value::Object(seen).to_string());
@@ -615,6 +632,8 @@ fn main() -> ExitCode {
         gate::log(&format!("finished {}: exit {code} after {secs} s", gate::ticket_id(&t)));
         if code == 0 {
             gate::record_duration(&t.cmd, secs);
+        } else {
+            gate::count("gate.jobs.failed", 1);
         }
     }
     ExitCode::from(code)

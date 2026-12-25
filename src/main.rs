@@ -9,10 +9,12 @@
 //! Both are pushed straight into the page (no files, no polling).
 #![windows_subsystem = "windows"]
 
+mod crash;
 mod focus;
 mod gate;
 mod gpu;
 mod live;
+mod report;
 mod scan;
 mod update;
 
@@ -76,6 +78,57 @@ enum UserEvent {
     Note(String),
     /// The window is fully covered (true) or can be seen again (false).
     Covered(bool),
+    /// The next crash to ask the user about (JSON), or "null" once none is left.
+    Crash(String),
+}
+
+/// Asks the page about the oldest waiting crash (only on builds that can send).
+fn next_crash(proxy: &EventLoopProxy<UserEvent>) {
+    let next = if report::can_send() && !report::always_send() { report::next_crash() } else { None };
+    let _ = proxy.send_event(UserEvent::Crash(next.map_or_else(|| "null".into(), |v| v.to_string())));
+}
+
+/// Crash and usage reports from the page: send, always send, don't send, and the two settings.
+fn report_action(msg: &str, proxy: EventLoopProxy<UserEvent>) {
+    let (act, arg) = msg.split_once(':').unwrap_or((msg, ""));
+    let arg = arg.to_string();
+    match act {
+        "crash-drop" => {
+            report::drop_crash(&arg);
+            next_crash(&proxy);
+        }
+        "crash-send" | "crash-always" => {
+            let always = act == "crash-always";
+            if always {
+                report::set_always_send(true);
+            }
+            thread::spawn(move || {
+                let note = match report::send_crash(&arg) {
+                    Ok(_) => "Crash report sent. Thank you!".to_string(),
+                    Err(e) => format!("Crash report not sent: {e}"),
+                };
+                let _ = proxy.send_event(UserEvent::Note(note));
+                if always {
+                    report::send_waiting();
+                }
+                next_crash(&proxy);
+            });
+        }
+        "reports-always" => report::set_always_send(arg == "1"),
+        "reports-usage" => report::set_usage(arg == "1"),
+        "count" if arg.starts_with("widget.page.") && report::COUNTERS.contains(&arg.as_str()) => gate::count(&arg, 1),
+        _ => {}
+    }
+}
+
+/// At start, then once a day: crashes the user chose to always send, and the weekly usage counts.
+fn start_reports() {
+    thread::spawn(|| loop {
+        thread::sleep(Duration::from_secs(90));
+        report::send_waiting();
+        report::send_usage_if_due();
+        thread::sleep(Duration::from_secs(86_400));
+    });
 }
 
 /// Tells the page when the window is fully covered, so it stops drawing nobody can see.
@@ -250,6 +303,8 @@ fn main() {
     // One agentMon at a time: the lock file stays open, unshared, while the app runs.
     let lock = fs::OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).open(dir.join("instance.lock"));
     let Ok(lock) = lock else { return };
+    crash::install("agentMon");
+    gate::count("widget.starts", 1);
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -260,6 +315,7 @@ fn main() {
     start_scanner(wake_rx, proxy.clone());
     start_live(proxy.clone(), action_rx);
     start_updater(proxy.clone(), update_rx);
+    start_reports();
 
     let state_path = dir.join("window.json");
     let mut state = load_state(&state_path);
@@ -302,8 +358,12 @@ fn main() {
         .with_default_context_menus(false)
         .with_background_color((20, 16, 10, 255))
         .with_initialization_script(&format!(
-            "window.AGENTMON_APP = true; window.AGENTMON_PINNED = {pinned}; window.AGENTMON_VERSION = {};",
-            js_str(&update::label())
+            "window.AGENTMON_APP = true; window.AGENTMON_PINNED = {pinned}; window.AGENTMON_VERSION = {}; window.AGENTMON_REPORTS = {};",
+            js_str(&update::label()),
+            {
+                let s = report::settings();
+                json!({ "canSend": report::can_send(), "always": s["alwaysCrash"].as_bool().unwrap_or(false), "usage": s["usage"].as_bool().unwrap_or(false) })
+            }
         ))
         .with_custom_protocol("agentmon".into(), move |_id, req| serve(&req))
         .with_ipc_handler(move |req: Request<String>| {
@@ -335,6 +395,10 @@ fn main() {
                 }
                 m if m.starts_with("cancel:") || m.starts_with("stop:") => {
                     let _ = action_tx.send(m.to_string());
+                    None
+                }
+                m if m.starts_with("crash-") || m.starts_with("reports-") || m.starts_with("count:") => {
+                    report_action(m, ipc_proxy.clone());
                     None
                 }
                 m => {
@@ -445,6 +509,7 @@ fn main() {
                 last_slow = Some(data);
             }
             Event::UserEvent(UserEvent::Ready) => {
+                next_crash(&proxy);
                 if let Some(s) = &last_slow {
                     js(format!("window.agentMonSlow && window.agentMonSlow({s})"));
                 }
@@ -453,6 +518,7 @@ fn main() {
                 }
             }
             Event::UserEvent(UserEvent::Note(t)) => js(format!("window.agentMonNote && window.agentMonNote({})", js_str(&t))),
+            Event::UserEvent(UserEvent::Crash(c)) => js(format!("window.agentMonCrash && window.agentMonCrash({c})")),
             Event::UserEvent(UserEvent::Covered(c)) => js(format!("window.agentMonCovered && window.agentMonCovered({c})")),
             Event::UserEvent(UserEvent::Focused(ok)) => js(format!("window.agentMonFocused && window.agentMonFocused({ok})")),
             Event::UserEvent(UserEvent::Attention) => {
@@ -466,6 +532,7 @@ fn main() {
                 save_state(&state_path, &mut state, &window);
                 match update::swap_in() {
                     Ok(exe) => {
+                        gate::count("widget.updates", 1);
                         // Let go of the single-instance lock, start the new exe, leave.
                         gate::resume_leftovers();
                         drop(lock.take());
