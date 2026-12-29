@@ -130,7 +130,15 @@ agent never gets exit 4 by mistake.
 **Estimates.** The gate remembers how long each command took the last five times it succeeded. `status` shows when each
 entry should start and end, and a waiting entry prints its estimated start, from those runs; a command it has never
 seen has no estimate (and neither does anything waiting behind it). When an exclusive run is next in line, every waiting
-entry says so, so agents know nothing else starts until it is done. The gate log marks exclusive starts.
+entry says so, so agents know nothing else starts until it is done. The gate log marks exclusive starts. A running
+job with no past runs counts as ending in 15 minutes once it has run 15, so it cannot hold short jobs up for good.
+
+**Stalled jobs.** While a job runs, `agentmon-run` adds up the CPU its processes use (leaving out gate commands waiting inside it). When they use almost none for 10
+minutes (a script waiting forever on a browser or a server), the job is marked **stalled** on the Queue page, in
+status and in the gate log, and the agent sees a warning in the job's output. It is only a warning: stop the job
+with **Stop** if it is hung.
+
+**Gate commands inside a gate job.** A script that runs inside a gate job may call `agentmon-run` again. That inner command runs at once in its parent's slot instead of waiting in line behind it, which would never end (an exclusive job waiting on itself). The gate log notes it.
 
 Exit codes: the command's own; 2 bad arguments; 3 gave up (`--wait-max`); 4 canceled from the widget.
 `%LOCALAPPDATA%\agentMon\gate.log` records when each entry starts (and how long it waited), when it finishes (exit

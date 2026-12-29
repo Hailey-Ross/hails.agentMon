@@ -361,12 +361,59 @@ agentMon build gate: how agents use it (agentmon-run guide prints this; it alway
 - Batches: agentmon-run batch -- \"cmd 1\" \"cmd 2\" (stops at the first failure unless --keep-going).
 - Don't hog the queue: at most one waiting entry per sub-agent or task, and never more than two per agent.
   Split long series into separate entries so others can run in between. Use --wait-max MIN on steps that can hang.
+- Put a time limit inside every script that waits on something (a browser, a server, a download): --wait-max only
+  limits the wait in line. A running job whose processes use almost no CPU for 10 minutes is marked stalled (on the
+  Queue page, in gate.log and in its own output); if yours is, stop it and fix it.
+- A script that runs inside a gate job may call agentmon-run again: it runs at once in the job's slot, it does not
+  queue behind it. Do not wrap a script in agentmon-run when it already queues its own steps.
 - Plan with the queue: agentmon-run status (or status --json) shows each entry, its locks, and when it should
   start and end, estimated from past runs of the same command. A waiting entry prints why it waits, its
   estimated start, and a heads-up when an exclusive run is next.
 - Exit 4 = the user canceled or stopped the entry from the agentMon widget: do not start it again on your own;
   tell the user. Exit 3 = gave up (--wait-max).
 ";
+
+/// Runs a command to its end. Once a minute it adds up the CPU its process tree used, and marks the ticket stalled
+/// while that stays near zero (gate::StallWatch): the Queue page and gate.log show it, and this output says so.
+fn run_watched(c: &mut Command, ticket: Option<&Ticket>) -> std::io::Result<std::process::ExitStatus> {
+    let Some(mut t) = ticket.cloned() else { return c.status() };
+    let mut child = c.spawn()?;
+    let mut watch = gate::StallWatch::default();
+    let mut next = Instant::now() + Duration::from_secs(60);
+    let mark = |t: &mut Ticket, at: u64| {
+        if t.path.exists() {
+            t.stalled = at;
+            gate::write_ticket(t);
+        }
+    };
+    loop {
+        if let Some(s) = child.try_wait()? {
+            if t.stalled != 0 {
+                mark(&mut t, 0);
+            }
+            return Ok(s);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        if Instant::now() < next {
+            continue;
+        }
+        next += Duration::from_secs(60);
+        let procs = live::processes();
+        let cpu = gate::tree_cpu(child.id(), &procs, live::cpu_ms);
+        let stalled = watch.sample(&cpu);
+        if stalled == (t.stalled != 0) {
+            continue;
+        }
+        mark(&mut t, if stalled { gate::now_ms() } else { 0 });
+        let msg = if stalled {
+            format!("looks stalled: under {} s of CPU in {} minutes. If it hangs, stop it and fix it (a time limit on each wait)", gate::STALL_CPU_MS / 1000, gate::STALL_MINUTES)
+        } else {
+            "is working again".to_string()
+        };
+        eprintln!("agentmon-run: this job {msg}");
+        gate::log(&format!("{} (\"{}\") {msg}", gate::ticket_id(&t), t.session));
+    }
+}
 
 fn exit_of(s: std::io::Result<std::process::ExitStatus>, what: &str) -> u8 {
     match s {
@@ -505,7 +552,7 @@ fn main() -> ExitCode {
                     let (s, e) = plan.get(&t.path).copied().unwrap_or((None, None));
                     serde_json::json!({
                         "id": gate::ticket_id(t), "session": t.session, "kind": t.kind, "state": if t.running { "running" } else { "waiting" },
-                        "cmd": t.cmd, "exclusive": t.exclusive, "afterGame": t.after_game, "locks": t.locks,
+                        "cmd": t.cmd, "exclusive": t.exclusive, "afterGame": t.after_game, "locks": t.locks, "stalled": t.stalled != 0,
                         "waitedSecs": (if t.running { t.started } else { now }).saturating_sub(t.created) / 1000,
                         "runningSecs": if t.running { Some(now.saturating_sub(t.started) / 1000) } else { None },
                         "startsInSecs": if t.running { None } else { secs(s) }, "endsInSecs": secs(e),
@@ -525,7 +572,7 @@ fn main() -> ExitCode {
                     (false, Some(s), _) => format!("starts in {}", about(s.saturating_sub(now))),
                     _ => String::new(),
                 };
-                let extra = [if t.exclusive { "exclusive" } else { "" }, if t.locks.is_empty() { "" } else { "locked" }, if t.after_game { "after game" } else { "" }, when.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(", ");
+                let extra = [if t.stalled != 0 { "STALLED: almost no CPU for 10+ min" } else { "" }, if t.exclusive { "exclusive" } else { "" }, if t.locks.is_empty() { "" } else { "locked" }, if t.after_game { "after game" } else { "" }, when.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(", ");
                 println!("{state:8} {:6} {:24} {}{}", t.kind, t.session, t.cmd, if extra.is_empty() { String::new() } else { format!("  ({extra})") });
             }
             return ExitCode::SUCCESS;
@@ -544,8 +591,17 @@ fn main() -> ExitCode {
         _ => {}
     }
 
-    // Inside this agent's own reservation: start at once.
-    let held = tickets.iter().find(|t| t.running && gate::hold_covers(t, owner, &o.session)).cloned();
+    let nested = gate::nested_in(me, &procs, &tickets).cloned();
+    if let Some(p) = &nested {
+        let what = if mode == "hold" { "a hold is not needed there" } else { "runs at once in its slot" };
+        eprintln!("agentmon-run: started from inside a running gate job (\"{}\"); {what}", p.session);
+        gate::log(&format!("{} (\"{}\") started a gate command inside itself; {what}", gate::ticket_id(p), p.session));
+        if mode == "hold" {
+            return ExitCode::SUCCESS;
+        }
+    }
+    // Inside this agent's own reservation, or inside a running gate job: start at once.
+    let held = tickets.iter().find(|t| t.running && gate::hold_covers(t, owner, &o.session)).cloned().or(nested);
     if held.is_none() && mode != "hold" {
         if let Some(h) = tickets.iter().find(|t| t.kind == "hold" && t.running && t.pid == owner) {
             eprintln!("agentmon-run: another agent of this Claude session holds a slot (\"{}\"); waiting for a turn. If that hold is yours, pass --session \"{}\"", h.session, h.session);
@@ -595,7 +651,7 @@ fn main() -> ExitCode {
         }
         ticket = Some(t);
     } else if o.exclusive || !o.locks.is_empty() {
-        eprintln!("agentmon-run: inside this session's held slot (its own exclusive / lock settings apply)");
+        eprintln!("agentmon-run: inside a held slot or a running gate job (its own exclusive / lock settings do not apply)");
     }
 
     // While it runs, a gone ticket means the user stopped it from the widget (which ended the command's processes).
@@ -608,7 +664,7 @@ fn main() -> ExitCode {
             }
             eprintln!("agentmon-run: [{}/{}] {c}", n + 1, cmd.len());
             // As typed: cmd reads its own command line, so the usual argument quoting (\") would reach the command.
-            let code = exit_of(std::os::windows::process::CommandExt::raw_arg(Command::new("cmd").arg("/C"), c).status(), c);
+            let code = exit_of(run_watched(std::os::windows::process::CommandExt::raw_arg(Command::new("cmd").arg("/C"), c), ticket.as_ref()), c);
             if code != 0 {
                 if first_fail == 0 {
                     first_fail = code;
@@ -621,7 +677,7 @@ fn main() -> ExitCode {
         }
         first_fail
     } else {
-        exit_of(Command::new(&cmd[0]).args(&cmd[1..]).status(), &cmd[0])
+        exit_of(run_watched(Command::new(&cmd[0]).args(&cmd[1..]), ticket.as_ref()), &cmd[0])
     };
     if stopped() {
         return canceled();

@@ -1198,9 +1198,10 @@
       const what = hold ? `slot reserved for a series of commands${j.expires ? ' · ' + fmt((j.expires - Date.now()) / 1000) + ' left' : ''}` : j.gated ? j.cmd : j.exe;
       const tags = [hold ? tag('busy', 'reserved') : j.kind === 'batch' ? tag('good', 'batch') : j.gated ? tag('good', 'through the gate') : j.game ? tag('plain', 'game') : tag('warn', 'outside the gate'),
         j.exclusive ? tag('bad', 'exclusive') : '', (j.locks || []).length ? tag('plain', 'lock: ' + j.locks.map((l) => l.split(/[\\/]/).pop()).join(', ')) : '',
-        j.paused ? tag('bad', 'paused by agentMon · ' + fmt((Date.now() - j.paused) / 1000)) : ''].join('');
+        j.paused ? tag('bad', 'paused by agentMon · ' + fmt((Date.now() - j.paused) / 1000)) : '',
+        j.stalled ? tag('bad', 'stalled · almost no CPU for ' + fmt((Date.now() - j.stalled) / 1000 + 600)) : ''].join('');
       const pid = app && j.sid && byId.get(j.sid) ? byId.get(j.sid).pid : 0;
-      return `<div class="row ${j.paused ? 'warn' : 'busy'}${pid ? ' focusable' : ''}" data-key="j-${j.pid}"${pid ? ` data-pid="${pid}" data-hint="${esc(proj(j))}"` : ''}>${proj(j) ? av(proj(j), 'sm') : '<span class="av sm neutral" aria-hidden="true">⚙</span>'}<div class="row-main">
+      return `<div class="row ${j.paused || j.stalled ? 'warn' : 'busy'}${pid ? ' focusable' : ''}" data-key="j-${j.pid}"${pid ? ` data-pid="${pid}" data-hint="${esc(proj(j))}"` : ''}>${proj(j) ? av(proj(j), 'sm') : '<span class="av sm neutral" aria-hidden="true">⚙</span>'}<div class="row-main">
         <div class="row-top"><b>${esc(who(j))}</b><span class="when">${secs != null ? esc(fmt(secs)) : ''}</span>${act}</div>
         <div class="sub mono-line">${esc(what)}</div><div class="tags">${tags}</div></div></div>`;
     };

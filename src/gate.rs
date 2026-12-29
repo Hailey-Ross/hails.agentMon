@@ -234,6 +234,8 @@ pub struct Ticket {
     /// Waits while the user plays a game: keeps its place in line without blocking it, and takes the next free
     /// slot once the game ends (see `parked`).
     pub after_game: bool,
+    /// When its process tree went quiet (almost no CPU for STALL_MINUTES; Unix ms), 0 while it works.
+    pub stalled: u64,
 }
 
 /// A waiting after-game ticket during a game: it keeps its place but lets the line move past it.
@@ -385,9 +387,48 @@ pub fn usual_ms(t: &Ticket, usual: &HashMap<String, u64>) -> Option<u64> {
     usual.get(&duration_key(&t.cmd)).map(|s| s * 1000)
 }
 
+/// A job with no past runs that has run this long counts as ending this long from now, so it cannot hold short jobs
+/// up for good (an exclusive entry lets past only jobs that end before the running ones do).
+pub const UNKNOWN_END_MS: u64 = 15 * 60_000;
+
 /// When a running entry should end: a hold at its expiry, a run after its usual time (at least a minute from now).
 fn running_end(t: &Ticket, usual: &HashMap<String, u64>, now: u64) -> Option<u64> {
-    if t.kind == "hold" && t.expires > 0 { Some(t.expires) } else { usual_ms(t, usual).map(|d| (t.started + d).max(now + 60_000)) }
+    if t.kind == "hold" && t.expires > 0 {
+        return Some(t.expires);
+    }
+    match usual_ms(t, usual) {
+        Some(d) => Some((t.started + d).max(now + 60_000)),
+        None if t.kind != "hold" && now >= t.started + UNKNOWN_END_MS => Some(now + UNKNOWN_END_MS),
+        None => None,
+    }
+}
+
+#[allow(dead_code)]
+pub const STALL_MINUTES: usize = 10;
+#[allow(dead_code)]
+pub const STALL_CPU_MS: u64 = 3_000;
+
+/// A running job's CPU use, sampled once a minute: stalled when its whole process tree used under STALL_CPU_MS in
+/// the last STALL_MINUTES (a hung script waiting on a browser, a stuck download).
+#[allow(dead_code)]
+#[derive(Default)]
+pub struct StallWatch {
+    last: HashMap<u32, u64>,
+    minutes: std::collections::VecDeque<u64>,
+}
+
+#[allow(dead_code)]
+impl StallWatch {
+    /// `cpu`: (pid, CPU ms so far) for each process in the tree now.
+    pub fn sample(&mut self, cpu: &[(u32, u64)]) -> bool {
+        let used = cpu.iter().map(|(p, ms)| ms.saturating_sub(self.last.get(p).copied().unwrap_or(0))).sum();
+        self.last = cpu.iter().copied().collect();
+        self.minutes.push_back(used);
+        if self.minutes.len() > STALL_MINUTES {
+            self.minutes.pop_front();
+        }
+        self.minutes.len() == STALL_MINUTES && self.minutes.iter().sum::<u64>() < STALL_CPU_MS
+    }
 }
 
 /// When everything running now should be done (what an exclusive entry waits for); None if nothing runs or one
@@ -499,6 +540,7 @@ pub fn read_tickets(alive: &HashMap<u32, &Proc>) -> Vec<Ticket> {
             expires,
             waiter,
             after_game: v["afterGame"].as_bool().unwrap_or(false),
+            stalled: v["stalled"].as_u64().unwrap_or(0),
         });
     }
     out.sort_by_key(|t| (t.created, t.pid));
@@ -514,7 +556,7 @@ pub fn ticket_id(t: &Ticket) -> String {
 pub fn write_ticket(t: &Ticket) {
     let v = json!({ "pid": t.pid, "created": t.created, "session": t.session, "cwd": t.cwd, "cmd": t.cmd,
         "state": if t.running { "running" } else { "waiting" }, "started": t.started,
-        "kind": t.kind, "exclusive": t.exclusive, "locks": t.locks, "expires": t.expires, "waiter": t.waiter, "afterGame": t.after_game });
+        "kind": t.kind, "exclusive": t.exclusive, "locks": t.locks, "expires": t.expires, "waiter": t.waiter, "afterGame": t.after_game, "stalled": t.stalled });
     let tmp = t.path.with_extension("tmp");
     if std::fs::write(&tmp, v.to_string()).is_ok() {
         let _ = std::fs::rename(&tmp, &t.path);
@@ -793,6 +835,29 @@ pub fn owner_of(pid: u32, procs: &[Proc]) -> u32 {
     first_parent
 }
 
+/// The running gate job that `pid` was started from, if any: a gate command inside a gate job runs in its
+/// parent's slot, since waiting in line behind its own parent would never end.
+#[allow(dead_code)]
+pub fn nested_in<'a>(pid: u32, procs: &[Proc], tickets: &'a [Ticket]) -> Option<&'a Ticket> {
+    let by: HashMap<u32, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
+    let mut cur = by.get(&pid)?.ppid;
+    for _ in 0..32 {
+        if let Some(t) = tickets.iter().find(|t| t.running && t.kind != "hold" && t.pid == cur) {
+            return Some(t);
+        }
+        cur = by.get(&cur)?.ppid;
+    }
+    None
+}
+
+/// CPU per process of `root`'s tree, leaving out agentmon-run: a gate command waiting in line inside a job
+/// polls the queue, and must not make a job that only waits look busy.
+#[allow(dead_code)]
+pub fn tree_cpu(root: u32, procs: &[Proc], cpu_ms: impl Fn(u32) -> Option<u64>) -> Vec<(u32, u64)> {
+    let gate: HashSet<u32> = procs.iter().filter(|p| p.exe == "agentmon-run.exe").map(|p| p.pid).collect();
+    tree(root, procs).into_iter().filter(|p| !gate.contains(p)).filter_map(|p| cpu_ms(p).map(|ms| (p, ms))).collect()
+}
+
 pub fn last_admit_file() -> PathBuf {
     dir().join("gate-last-admit")
 }
@@ -1052,7 +1117,7 @@ impl Keeper {
             .iter()
             .filter(|t| t.running)
             .map(|t| json!({ "id": ticket_id(t), "pid": t.pid, "gated": true, "session": t.session, "cmd": t.cmd, "started": t.started,
-                "kind": t.kind, "exclusive": t.exclusive, "locks": t.locks, "expires": t.expires }))
+                "kind": t.kind, "exclusive": t.exclusive, "locks": t.locks, "expires": t.expires, "stalled": t.stalled }))
             .chain(outs.iter().map(|o| {
                 json!({ "pid": o.pid, "gated": false, "exe": o.exe.trim_end_matches(".exe"), "started": o.started, "game": o.game,
                     "paused": self.paused.get(&o.pid).map(|(_, at)| *at) })
@@ -1326,5 +1391,60 @@ mod tests {
         assert!(!left_behind_node(&procs[1], &by, || Some("msbuild.exe app.sln".into())), "a build run on its own counts");
         assert!(!left_behind_node(&procs[2], &by, || None), "unknown command line counts");
         assert!(!left_behind_node(&procs[3], &by, node), "only MSBuild");
+    }
+
+    #[test]
+    fn a_job_with_no_past_runs_stops_holding_short_jobs_up_after_a_while() {
+        let now = 100 * 60_000;
+        let usual: HashMap<String, u64> = [("short", 60)].iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        let fresh = Ticket { cmd: "new-script".into(), kind: "run".into(), running: true, started: now - 5 * 60_000, ..Default::default() };
+        let old = Ticket { started: now - UNKNOWN_END_MS, ..fresh.clone() };
+        let short = Ticket { cmd: "short".into(), ..Default::default() };
+        assert_eq!(drain_end(&[&fresh], &usual, now), None);
+        assert!(!fits_before(usual_ms(&short, &usual), drain_end(&[&fresh], &usual, now), now));
+        assert_eq!(drain_end(&[&old], &usual, now), Some(now + UNKNOWN_END_MS));
+        assert!(fits_before(usual_ms(&short, &usual), drain_end(&[&old], &usual, now), now));
+        // A hold with no end stays unknown.
+        let hold = Ticket { kind: "hold".into(), ..old };
+        assert_eq!(drain_end(&[&hold], &usual, now), None);
+    }
+
+    #[test]
+    fn a_job_is_stalled_after_ten_quiet_minutes_and_not_before() {
+        let mut w = StallWatch::default();
+        // The first minute counts its start-up work.
+        assert!(!w.sample(&[(1, 5_000)]));
+        for i in 1..STALL_MINUTES as u64 - 1 {
+            assert!(!w.sample(&[(1, 5_000 + i * 10)]));
+        }
+        // Ten minutes, with the start-up minute still among them.
+        assert!(!w.sample(&[(1, 5_100)]));
+        // The start-up minute drops out: ten quiet minutes.
+        assert!(w.sample(&[(1, 5_110)]));
+        // A new process in the tree doing real work ends it.
+        assert!(!w.sample(&[(1, 5_120), (2, 4_000)]));
+    }
+
+    #[test]
+    fn a_gate_command_inside_a_running_gate_job_runs_in_its_slot() {
+        let p = |pid, ppid, exe: &str| Proc { pid, ppid, exe: exe.into() };
+        // agent 1 > agentmon-run 10 (running exclusive) > powershell 11 > agentmon-run 12 (the inner command).
+        let procs = [p(1, 0, "agent.exe"), p(10, 1, "agentmon-run.exe"), p(11, 10, "powershell.exe"), p(12, 11, "agentmon-run.exe"), p(20, 1, "agentmon-run.exe")];
+        let job = Ticket { pid: 10, running: true, kind: "run".into(), exclusive: true, ..Default::default() };
+        assert_eq!(nested_in(12, &procs, std::slice::from_ref(&job)).map(|t| t.pid), Some(10));
+        // A sibling started by the same agent is not inside it, and a waiting entry has no slot to share.
+        assert!(nested_in(20, &procs, std::slice::from_ref(&job)).is_none());
+        let waiting = Ticket { running: false, ..job.clone() };
+        assert!(nested_in(12, &procs, &[waiting]).is_none());
+        // Holds already let their own agent's commands in.
+        let hold = Ticket { kind: "hold".into(), ..job };
+        assert!(nested_in(12, &procs, &[hold]).is_none());
+    }
+
+    #[test]
+    fn a_job_that_only_waits_on_the_gate_counts_as_quiet() {
+        let p = |pid, ppid, exe: &str| Proc { pid, ppid, exe: exe.into() };
+        let procs = [p(10, 1, "powershell.exe"), p(11, 10, "agentmon-run.exe"), p(12, 10, "game.exe")];
+        assert_eq!(tree_cpu(10, &procs, |pid| Some(pid as u64)), vec![(10, 10), (12, 12)]);
     }
 }
