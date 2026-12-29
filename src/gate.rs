@@ -1032,7 +1032,12 @@ impl Keeper {
     pub fn tick(&mut self, procs: &[Proc]) -> Value {
         let now = now_ms();
         if now - self.cfg_read > 30_000 {
-            self.cfg = Config::load();
+            let cfg = Config::load();
+            // A game added to "play" while it already runs is checked again.
+            if cfg.play != self.cfg.play {
+                self.games_seen.clear();
+            }
+            self.cfg = cfg;
             self.cfg_read = now;
         }
         let load = self.cpu.sample();
