@@ -124,7 +124,7 @@ fn tools() -> Value {
           "inputSchema": s(json!({ "label": { "type": "string", "description": "Codex only: a short name for this conversation" }, "workspace": { "type": "string", "description": "Codex only: the absolute path of the workspace folder you work in; pairs you with the Claude session in the same project" } }), &[]) },
         { "name": "peers", "description": "Agents in the mailbox (seen in the last 24 h): handle, client, name, project, last contact, online, and pairs (counterparts in the same project).",
           "inputSchema": s(json!({ "as": as_ }), &[]) },
-        { "name": "send", "description": "Send a message to one peer by exact handle, or to \"counterpart\": the one online peer of the other client working in your project. Bodies up to 8 KiB, kept 24 h. The same retry_key with the same content returns the first send.",
+        { "name": "send", "description": "Send a message to one peer by exact handle; to codex@<project> or claude@<project> (whichever such agent next works in that project picks it up, so it outlives one conversation); or to \"counterpart\": the online peer of the other client in your project, else its project address. Bodies up to 8 KiB, kept 24 h. The same retry_key with the same content returns the first send.",
           "inputSchema": s(json!({ "to": { "type": "string" }, "kind": kinds, "body": { "type": "string" }, "retry_key": { "type": "string" }, "as": as_ }), &["to", "kind", "body", "retry_key"]) },
         { "name": "inbox", "description": "Your pending messages, oldest first. Reading does not remove them; ack each one you have seen.",
           "inputSchema": s(json!({ "limit": { "type": "integer", "minimum": 1, "maximum": 50 }, "as": as_ }), &[]) },
@@ -155,27 +155,35 @@ fn call(name: &str, args: &Value) -> Result<Value, String> {
         "send" => {
             let me = caller(args)?;
             let s = |k: &str| args[k].as_str().unwrap_or("").to_string();
-            let to = mail::resolve(&me.handle, &s("to"), alive)?;
+            let to = mail::resolve(&me, &s("to"), alive)?;
             mail::send(&me, &to, &s("kind"), &s("body"), &s("retry_key"), None)
         }
         "inbox" => {
             let me = caller(args)?;
             let limit = args["limit"].as_u64().unwrap_or(20) as usize;
-            Ok(json!({ "you": me.handle, "note": NOTE, "messages": mail::inbox(&me.handle, limit) }))
+            Ok(json!({ "you": me.handle, "note": NOTE, "messages": mail::inbox(&me, limit) }))
         }
         "ack" => {
             let me = caller(args)?;
-            mail::ack(&me.handle, args["id"].as_str().unwrap_or(""))
+            mail::ack(&me, args["id"].as_str().unwrap_or(""))
         }
         "reply" => {
             let me = caller(args)?;
             let parent = args["parent_id"].as_str().unwrap_or("");
             let m = mail::find(parent).ok_or("no such message (expired or never sent)")?;
-            if m["to"] != me.handle.as_str() {
+            let mine = m["to"] == me.handle.as_str() || m["ackedBy"] == me.handle.as_str() || mail::inbox(&me, 50).iter().any(|x| x["id"] == parent);
+            if !mine {
                 return Err("you can only reply to a message addressed to you".into());
             }
             let s = |k: &str| args[k].as_str().unwrap_or("").to_string();
-            mail::send(&me, m["from"].as_str().unwrap_or(""), &s("kind"), &s("body"), &s("retry_key"), Some(parent))
+            // A sender that has gone (a Codex conversation ends) is reached at its project address instead.
+            let from = m["from"].as_str().unwrap_or("");
+            let gone = mail::stored(from).is_none_or(|p| !alive(p["anchor"].as_u64().unwrap_or(0) as u32, p["anchorStarted"].as_u64().unwrap_or(0)));
+            let to = match mail::project_address(m["fromClient"].as_str().unwrap_or(""), m["project"].as_str().unwrap_or("")) {
+                Some(a) if gone => a,
+                _ => from.to_string(),
+            };
+            mail::send(&me, &to, &s("kind"), &s("body"), &s("retry_key"), Some(parent))
         }
         _ => Err(format!("unknown tool {name}")),
     }
@@ -234,6 +242,9 @@ fn uri_path(uri: &str) -> Option<String> {
 /// Check in as soon as the client connects, so every Claude session and Codex conversation shows up in agentMon
 /// without being asked to; a workspace from the client's roots pairs a Codex with its Claude counterpart.
 fn check_in(workspace: Option<&str>) {
+    if HANDED_OFF.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     if let Ok(mut me) = identify(None, workspace) {
         keep_workspace(&mut me);
         let _ = mail::save_peer(&me);
@@ -242,31 +253,120 @@ fn check_in(workspace: Option<&str>) {
 
 const ROOTS_ID: &str = "agentmon-roots";
 
+/// The installed bridge and when it was written: an install while this copy runs puts a newer one there.
+fn installed() -> Option<(std::path::PathBuf, std::time::SystemTime)> {
+    let p = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("agentMon").join("agentmon-mcp.exe");
+    let t = std::fs::metadata(&p).ok()?.modified().ok()?;
+    Some((p, t))
+}
+
+/// Set once this copy forwards to a newer one; it then stops its own check-ins.
+static HANDED_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct Next {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+}
+
+type Out = std::sync::Arc<std::sync::Mutex<std::io::Stdout>>;
+
+fn emit(out: &Out, v: &impl std::fmt::Display) -> bool {
+    let mut o = out.lock().unwrap_or_else(|e| e.into_inner());
+    writeln!(o, "{v}").and_then(|_| o.flush()).is_ok()
+}
+
+/// Starts the newer installed bridge, gives it the client's handshake again and passes its output on (all but its
+/// answer to that handshake, which the client already has). Installs then take effect without restarting anything.
+fn hand_off(exe: &std::path::Path, init: &str, out: &Out) -> Option<Next> {
+    use std::os::windows::process::CommandExt;
+    let mut child = std::process::Command::new(exe)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .ok()?;
+    let mut stdin = child.stdin.take()?;
+    let stdout = child.stdout.take()?;
+    let init_id = serde_json::from_str::<Value>(init).ok()?["id"].clone();
+    let ready = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+    if writeln!(stdin, "{init}\n{ready}").and_then(|_| stdin.flush()).is_err() {
+        let _ = child.kill();
+        return None;
+    }
+    let out = out.clone();
+    std::thread::spawn(move || {
+        let mut skip = true;
+        for line in std::io::BufReader::new(stdout).lines() {
+            let Ok(l) = line else { break };
+            if skip && serde_json::from_str::<Value>(&l).is_ok_and(|v| v["id"] == init_id && v.get("method").is_none()) {
+                skip = false;
+                continue;
+            }
+            if !emit(&out, &l) {
+                break;
+            }
+        }
+    });
+    Some(Next { child, stdin })
+}
+
 fn main() {
     let stdin = std::io::stdin();
-    let mut out = std::io::stdout().lock();
+    let out: Out = std::sync::Arc::new(std::sync::Mutex::new(std::io::stdout()));
     let mut roots = false;
+    let started = installed().map(|(_, t)| t);
+    let (mut init, mut ready, mut next, mut next_at): (Option<String>, bool, Option<Next>, Option<std::time::SystemTime>) = (None, false, None, None);
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
             continue;
         }
+        // A newer bridge installed since this one started (and fully written): forward everything to it from here.
+        if let (true, Some(i), Some((exe, t))) = (ready, init.as_deref(), installed()) {
+            let settled = t.elapsed().is_ok_and(|d| d.as_secs() >= 3);
+            if settled && Some(t) != started && Some(t) != next_at {
+                if let Some(n) = hand_off(&exe, i, &out) {
+                    if let Some(mut old) = next.replace(n) {
+                        let _ = old.child.kill();
+                    }
+                    next_at = Some(t);
+                    HANDED_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+        if let Some(n) = next.as_mut() {
+            if writeln!(n.stdin, "{line}").and_then(|_| n.stdin.flush()).is_ok() {
+                continue;
+            }
+            next = None;
+            HANDED_OFF.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
         let reply = match serde_json::from_str::<Value>(&line) {
             Ok(msg) => {
                 match msg["method"].as_str() {
-                    Some("initialize") => roots = !msg["params"]["capabilities"]["roots"].is_null(),
+                    Some("initialize") => {
+                        roots = !msg["params"]["capabilities"]["roots"].is_null();
+                        init = Some(line.clone());
+                    }
                     Some("notifications/initialized") => {
+                        ready = true;
                         check_in(None);
-                        if roots {
-                            let ask = json!({ "jsonrpc": "2.0", "id": ROOTS_ID, "method": "roots/list" });
-                            if writeln!(out, "{ask}").and_then(|_| out.flush()).is_err() {
-                                break;
-                            }
+                        // Again each minute while connected: a resumed Claude session settles on its real id and
+                        // name a little after start, and the Mail page sees who is still around.
+                        static TICK: std::sync::Once = std::sync::Once::new();
+                        TICK.call_once(|| {
+                            std::thread::spawn(|| loop {
+                                std::thread::sleep(std::time::Duration::from_secs(60));
+                                check_in(None);
+                            });
+                        });
+                        if roots && !emit(&out, &json!({ "jsonrpc": "2.0", "id": ROOTS_ID, "method": "roots/list" })) {
+                            break;
                         }
                     }
                     Some("notifications/roots/list_changed") if roots => {
-                        let ask = json!({ "jsonrpc": "2.0", "id": ROOTS_ID, "method": "roots/list" });
-                        let _ = writeln!(out, "{ask}").and_then(|_| out.flush());
+                        emit(&out, &json!({ "jsonrpc": "2.0", "id": ROOTS_ID, "method": "roots/list" }));
                     }
                     None if msg["id"] == ROOTS_ID => {
                         let first = msg["result"]["roots"].as_array().and_then(|r| r.first()).and_then(|r| r["uri"].as_str()).and_then(uri_path);
@@ -282,13 +382,15 @@ fn main() {
             Err(_) => Some(json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "parse error" } })),
         };
         if let Some(r) = reply {
-            if writeln!(out, "{r}").and_then(|_| out.flush()).is_err() {
+            if !emit(&out, &r) {
                 break;
             }
         }
     }
+    if let Some(mut n) = next {
+        let _ = n.child.kill();
+    }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

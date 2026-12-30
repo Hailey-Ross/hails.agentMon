@@ -91,6 +91,15 @@ pub fn save_peer(me: &Me) -> Result<(), String> {
     if first {
         audit("register", json!({ "handle": me.handle, "client": me.client, "name": me.name, "project": me.project }));
     }
+    // A Claude session has one handle: one saved under the same process earlier (a resumed session first starts
+    // with a fresh id and name, then switches to the resumed one) is the same agent, so it goes.
+    if me.client == "claude" {
+        for e in fs::read_dir(peers_dir()).into_iter().flatten().flatten() {
+            if e.path() != path && read(&e.path()).is_some_and(|v| v["client"] == "claude" && v["anchor"].as_u64() == Some(me.anchor as u64) && v["anchorStarted"].as_u64() == Some(me.anchor_started)) {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
     Ok(())
 }
 
@@ -140,17 +149,37 @@ pub fn peers(alive: impl Fn(u32, u64) -> bool) -> Vec<Value> {
     out
 }
 
-/// `to` as given, or for "counterpart" the one online peer paired with `me`.
-pub fn resolve(me: &str, to: &str, alive: impl Fn(u32, u64) -> bool) -> Result<String, String> {
+/// The project address of an agent: "codex@<project>" reaches whichever Codex next works in that project, so mail
+/// outlives one conversation. Project names compare without case.
+pub fn project_address(client: &str, project: &str) -> Option<String> {
+    (!project.is_empty() && (client == "claude" || client == "codex")).then(|| format!("{client}@{}", project.to_lowercase()))
+}
+
+fn is_project_address(to: &str) -> bool {
+    to.split_once('@').is_some_and(|(c, p)| matches!(c.to_lowercase().as_str(), "claude" | "codex") && !p.is_empty())
+}
+
+/// Messages to `me`: its own handle, or its project address.
+fn for_me(m: &Value, me: &Me) -> bool {
+    m["to"] == me.handle.as_str() || project_address(&me.client, &me.project).is_some_and(|a| m["to"] == a.as_str())
+}
+
+/// `to` as given; for "counterpart" the one online peer of the other client paired with `me`, or when none is
+/// online, that client's project address (delivered when one connects in this project).
+pub fn resolve(me: &Me, to: &str, alive: impl Fn(u32, u64) -> bool) -> Result<String, String> {
     if to != "counterpart" {
-        return Ok(to.to_string());
+        return Ok(match to.split_once('@') {
+            Some((c, p)) if is_project_address(to) => format!("{}@{}", c.to_lowercase(), p.to_lowercase()),
+            _ => to.to_string(),
+        });
     }
     let all = peers(alive);
-    let mine = all.iter().find(|p| p["handle"] == me).map(|p| p["pairs"].clone()).unwrap_or(Value::Null);
+    let mine = all.iter().find(|p| p["handle"] == me.handle.as_str()).map(|p| p["pairs"].clone()).unwrap_or(Value::Null);
     let online: Vec<&str> = all.iter().filter(|p| p["online"] == true && mine.as_array().is_some_and(|a| a.contains(&p["handle"]))).filter_map(|p| p["handle"].as_str()).collect();
+    let other = if me.client == "claude" { "codex" } else { "claude" };
     match online.as_slice() {
         [one] => Ok(one.to_string()),
-        [] => Err("no counterpart online in this project; call peers".into()),
+        [] => project_address(other, &me.project).ok_or_else(|| "no counterpart online and no project known; register with workspace".into()),
         _ => Err(format!("several counterparts ({}); name one", online.join(", "))),
     }
 }
@@ -202,8 +231,8 @@ pub fn send(me: &Me, to: &str, kind: &str, body: &str, retry_key: &str, reply_to
     if to == me.handle {
         return Err("cannot send to yourself".into());
     }
-    if !peer_exists(to) {
-        return Err(format!("no peer {to:?}; call peers for the list"));
+    if !peer_exists(to) && !is_project_address(to) {
+        return Err(format!("no peer {to:?}; call peers for the list, or use codex@<project> / claude@<project>"));
     }
     let all = messages();
     // A retry with the same key: the same content returns the first send, different content is refused.
@@ -225,13 +254,13 @@ pub fn send(me: &Me, to: &str, kind: &str, body: &str, retry_key: &str, reply_to
     Ok(json!({ "id": id, "thread": m["thread"], "expires": m["expires"] }))
 }
 
-/// Pending (not acknowledged, not expired) messages for `handle`, oldest first.
-pub fn inbox(handle: &str, limit: usize) -> Vec<Value> {
+/// Pending (not acknowledged, not expired) messages for `me` (its handle or its project address), oldest first.
+pub fn inbox(me: &Me, limit: usize) -> Vec<Value> {
     let t = now();
     messages()
         .into_iter()
         .map(|(_, m)| m)
-        .filter(|m| m["to"] == handle && m["acked"].is_null() && m["expires"].as_u64().unwrap_or(0) >= t)
+        .filter(|m| for_me(m, me) && m["acked"].is_null() && m["expires"].as_u64().unwrap_or(0) >= t)
         .take(limit.clamp(1, 50))
         .map(|mut m| {
             m.as_object_mut().map(|o| o.remove("retryKey"));
@@ -244,17 +273,19 @@ pub fn find(id: &str) -> Option<Value> {
     read(&msgs_dir().join(format!("{}.json", safe(id))))
 }
 
-/// Marks a message to `handle` as seen. Acknowledging again changes nothing.
-pub fn ack(handle: &str, id: &str) -> Result<Value, String> {
+/// Marks a message to `me` as seen (a project-address message is then gone for the others). Acknowledging again
+/// changes nothing.
+pub fn ack(me: &Me, id: &str) -> Result<Value, String> {
     let path = msgs_dir().join(format!("{}.json", safe(id)));
     let mut m = read(&path).ok_or("no such message (expired or never sent)")?;
-    if m["to"] != handle {
+    if !for_me(&m, me) && m["ackedBy"] != me.handle.as_str() {
         return Err("that message is not addressed to you".into());
     }
     if m["acked"].is_null() {
         m["acked"] = json!(now());
+        m["ackedBy"] = json!(me.handle);
         write_whole(&path, &m)?;
-        audit("ack", json!({ "id": id, "by": handle }));
+        audit("ack", json!({ "id": id, "by": me.handle }));
     }
     Ok(json!({ "id": id, "acked": m["acked"] }))
 }
@@ -313,12 +344,12 @@ mod tests {
         let again = send(&a, "b", "question", "phrase one", "k1", None).unwrap();
         assert_eq!(first["id"], again["id"]);
         assert!(send(&a, "b", "question", "changed", "k1", None).is_err());
-        assert_eq!(inbox("b", 10).len(), 1);
-        assert!(inbox("c", 10).is_empty());
-        assert!(ack("c", first["id"].as_str().unwrap()).is_err());
-        ack("b", first["id"].as_str().unwrap()).unwrap();
-        ack("b", first["id"].as_str().unwrap()).unwrap();
-        assert!(inbox("b", 10).is_empty());
+        assert_eq!(inbox(&b, 10).len(), 1);
+        assert!(inbox(&c, 10).is_empty());
+        assert!(ack(&c, first["id"].as_str().unwrap()).is_err());
+        ack(&b, first["id"].as_str().unwrap()).unwrap();
+        ack(&b, first["id"].as_str().unwrap()).unwrap();
+        assert!(inbox(&b, 10).is_empty());
         let r = send(&b, "a", "answer", "phrase two", "k2", first["id"].as_str()).unwrap();
         assert_eq!(r["thread"], first["thread"]);
         assert!(send(&a, "nobody", "question", "x", "k3", None).is_err());
@@ -330,8 +361,18 @@ mod tests {
         let pairs = |h: &str| ps.iter().find(|p| p["handle"] == h).unwrap()["pairs"].clone();
         assert_eq!(pairs("x").as_array().unwrap().len(), 3);
         assert_eq!(pairs("a"), json!(["x"]));
-        assert_eq!(resolve("a", "counterpart", |_, _| true).unwrap(), "x");
-        assert!(resolve("x", "counterpart", |_, _| true).is_err());
+        assert_eq!(resolve(&a, "counterpart", |_, _| true).unwrap(), "x");
+        assert!(resolve(&x, "counterpart", |_, _| true).is_err());
+        assert_eq!(resolve(&a, "counterpart", |_, _| false).unwrap(), "codex@p");
+        assert_eq!(resolve(&a, "Codex@P", |_, _| true).unwrap(), "codex@p");
+        // Mail to a project address waits for whichever Codex next works there; the first to ack takes it.
+        let m = send(&a, "codex@p", "question", "for the next codex", "k5", None).unwrap();
+        let y = Me { handle: "y".into(), client: "codex".into(), name: "y".into(), project: "P".into(), cwd: "D".into(), anchor: 4, anchor_started: 7 };
+        assert_eq!(inbox(&y, 10).len(), 1);
+        assert_eq!(inbox(&x, 10).len(), 1);
+        assert!(ack(&b, m["id"].as_str().unwrap()).is_err());
+        ack(&y, m["id"].as_str().unwrap()).unwrap();
+        assert!(inbox(&x, 10).is_empty());
         assert!(related("F:\\Work\\proj", "f:/work/proj/src") && !related("F:\\Work\\proj", "F:\\Work\\project"));
         let log = overview(|_, _| true, 100);
         assert!(log["log"].as_array().unwrap().iter().any(|l| l["body"] == "phrase two"));
