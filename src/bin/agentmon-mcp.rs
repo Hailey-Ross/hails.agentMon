@@ -46,13 +46,12 @@ fn anchor() -> Option<(String, u32, u64)> {
 /// Who is calling, worked out again on every call (a resumed Claude session gets a new session file).
 fn identify(label: Option<&str>, workspace: Option<&str>) -> Result<mail::Me, String> {
     let (client, pid, started) = anchor().ok_or("agentmon-mcp must be started by Claude Code (claude.exe) or Codex (codex.exe)")?;
-    let here = workspace.filter(|w| !w.trim().is_empty()).map(str::to_string).unwrap_or_else(|| std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default());
     if client == "claude" {
         let home = std::env::var_os("USERPROFILE").ok_or("no USERPROFILE")?;
         let f = std::path::PathBuf::from(home).join(".claude").join("sessions").join(format!("{pid}.json"));
         let s: Value = std::fs::read(&f).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or("this Claude session has no session file yet")?;
         let sid = s["sessionId"].as_str().unwrap_or("");
-        let cwd = s["cwd"].as_str().unwrap_or(&here).to_string();
+        let cwd = s["cwd"].as_str().unwrap_or("").to_string();
         let mut name = s["name"].as_str().unwrap_or("").to_string();
         if name.is_empty() {
             name = format!("Claude ({})", leaf(&cwd));
@@ -65,8 +64,15 @@ fn identify(label: Option<&str>, workspace: Option<&str>) -> Result<mail::Me, St
         Some(l) => format!("codex-{pid}-{l}"),
         None => format!("codex-{pid}"),
     };
-    let name = label.map_or_else(|| format!("Codex ({})", leaf(&here)), |l| format!("Codex {l}"));
-    Ok(mail::Me { handle, client, name, project: leaf(&here), cwd: here, anchor: pid, anchor_started: started })
+    // Codex runs its tools from ~/.codex, which says nothing about the work: only a given workspace counts.
+    let ws = workspace.map(str::trim).filter(|w| !w.is_empty()).unwrap_or("").to_string();
+    let project = if ws.is_empty() { String::new() } else { leaf(&ws) };
+    let name = match (&label, project.is_empty()) {
+        (Some(l), _) => format!("Codex {l}"),
+        (None, false) => format!("Codex ({project})"),
+        (None, true) => "Codex".to_string(),
+    };
+    Ok(mail::Me { handle, client, name, project, cwd: ws, anchor: pid, anchor_started: started })
 }
 
 /// The caller, optionally speaking as a handle it registered earlier (it must belong to the same process).
@@ -89,9 +95,16 @@ fn keep_workspace(me: &mut mail::Me) {
     if me.client != "codex" {
         return;
     }
-    if let Some(s) = mail::stored(&me.handle) {
+    if !me.cwd.is_empty() {
+        return;
+    }
+    let codex_home = |c: &str| c.to_lowercase().trim_end_matches('\\').ends_with("\\.codex");
+    let plain = format!("codex-{}", me.anchor);
+    let found = [me.handle.as_str(), plain.as_str()].into_iter().filter_map(mail::stored).find(|s| s["anchorStarted"].as_u64() == Some(me.anchor_started) && s["cwd"].as_str().is_some_and(|c| !c.is_empty() && !codex_home(c)));
+    if let Some(s) = found {
+        let same = s["handle"] == me.handle.as_str();
         for (k, f) in [("name", &mut me.name), ("project", &mut me.project), ("cwd", &mut me.cwd)] {
-            if let Some(v) = s[k].as_str() {
+            if let Some(v) = s[k].as_str().filter(|_| k != "name" || same) {
                 *f = v.to_string();
             }
         }
@@ -126,9 +139,11 @@ fn call(name: &str, args: &Value) -> Result<Value, String> {
     mail::purge();
     match name {
         "register" => {
-            let me = identify(args["label"].as_str(), args["workspace"].as_str())?;
+            let mut me = identify(args["label"].as_str(), args["workspace"].as_str())?;
+            keep_workspace(&mut me);
             mail::save_peer(&me)?;
-            Ok(json!({ "handle": me.handle, "client": me.client, "name": me.name, "project": me.project,
+            let hint = (me.client == "codex" && me.cwd.is_empty()).then_some("No workspace known: call register again with workspace (the absolute path of the folder you work in) to be paired with the Claude session in that project.");
+            Ok(json!({ "handle": me.handle, "client": me.client, "name": me.name, "project": me.project, "hint": hint,
                 "counterparts": mail::peers(alive).into_iter().find(|p| p["handle"] == me.handle.as_str()).map(|p| p["pairs"].clone()),
                 "tools": ["peers", "send", "inbox", "ack", "reply"], "limits": { "bodyBytes": mail::MAX_BODY, "expiresHours": 24 } }))
         }
@@ -179,7 +194,7 @@ fn handle(msg: &Value) -> Option<Value> {
             let v = if PROTOCOLS.contains(&asked) { asked } else { PROTOCOLS[0] };
             answer(&id, json!({ "protocolVersion": v, "capabilities": { "tools": {} },
                 "serverInfo": { "name": "agentmon", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": format!("agentMon's local mailbox between agents on this PC. Call register first, then peers, send, inbox, ack, reply. Check your inbox when a task starts, before touching shared files, at review points and before finishing. {NOTE}") }))
+                "instructions": format!("agentMon's local mailbox between agents on this PC. Call register first (Codex: pass workspace, the absolute path of your workspace folder, so you are paired with the Claude session in that project), then peers, send, inbox, ack, reply. Check your inbox when a task starts, before touching shared files, at review points and before finishing. {NOTE}") }))
         }
         "ping" => answer(&id, json!({})),
         "tools/list" => answer(&id, json!({ "tools": tools() })),
@@ -220,9 +235,7 @@ fn uri_path(uri: &str) -> Option<String> {
 /// without being asked to; a workspace from the client's roots pairs a Codex with its Claude counterpart.
 fn check_in(workspace: Option<&str>) {
     if let Ok(mut me) = identify(None, workspace) {
-        if workspace.is_none() {
-            keep_workspace(&mut me);
-        }
+        keep_workspace(&mut me);
         let _ = mail::save_peer(&me);
     }
 }

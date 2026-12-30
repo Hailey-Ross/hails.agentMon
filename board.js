@@ -1167,7 +1167,10 @@
       const iso = (t) => new Date(t).toISOString();
       const names = new Map(mailbox.peers.map((p) => [p.handle, p.name]));
       const who = (h, n) => esc(n || names.get(h) || h);
-      const peers = mailbox.peers.map((p) => `<div class="row ${p.online ? 'ready' : ''}" data-key="mp-${esc(p.handle)}"><div class="row-main"><div class="row-top"><b>${esc(p.name)}</b>${tag(p.online ? 'ready' : 'plain', p.online ? 'online' : 'offline')}<span class="when">${esc(ago(iso(p.last)))}</span></div><div class="sub">${esc(p.client)} · ${esc(p.project)} · <span class="mono-line">${esc(p.handle)}</span></div></div></div>`);
+      const peers = mailbox.peers.slice().sort((a, b) => (b.online - a.online) || (b.last - a.last)).map((p) => {
+        const pairs = (p.pairs || []).map((h) => names.get(h) || h);
+        return `<div class="row ${p.online ? 'ready' : ''}" data-key="mp-${esc(p.handle)}"><div class="row-main"><div class="row-top"><b>${esc(p.name)}</b>${tag(p.online ? 'ready' : 'plain', p.online ? 'online' : 'offline')}<span class="when">${esc(ago(iso(p.last)))}</span></div><div class="sub">${esc(p.client)} · ${p.project ? esc(p.project) : 'no workspace yet'} · <span class="mono-line">${esc(p.handle)}</span></div>${pairs.length ? `<div class="sub">paired with ${esc(pairs.join(', '))}</div>` : ''}</div></div>`;
+      });
       const pending = new Set(mailbox.pending.map((m) => m.id));
       const log = mailbox.log.map((e, i) => {
         const when = `<span class="when">${esc(ago(iso(e.at)))}</span>`;

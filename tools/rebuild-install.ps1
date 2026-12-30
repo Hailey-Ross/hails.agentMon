@@ -70,8 +70,10 @@ Copy-Item (Join-Path $target 'release\agentmon.exe') (Join-Path $inst 'agentMon.
 $runNew = Join-Path $target 'release\agentmon-run.exe'
 if (Test-Path $runNew) {
     try { Copy-Item $runNew $gateExe -Force -ErrorAction Stop } catch {
+        # An older .old may still be running too: then step aside under a fresh name (the widget clears *.old).
         Remove-Item "$gateExe.old" -Force -ErrorAction SilentlyContinue
-        Rename-Item $gateExe "$gateExe.old" -ErrorAction SilentlyContinue
+        $aside = if (Test-Path "$gateExe.old") { $gateExe -replace '\.exe$', ".$(Get-Date -Format HHmmss).exe.old" } else { "$gateExe.old" }
+        Rename-Item $gateExe $aside -ErrorAction SilentlyContinue
         Copy-Item $runNew $gateExe -Force
     }
 }
@@ -80,8 +82,10 @@ $mcpNew = Join-Path $target 'release\agentmon-mcp.exe'
 $mcpExe = Join-Path $inst 'agentmon-mcp.exe'
 if (Test-Path $mcpNew) {
     try { Copy-Item $mcpNew $mcpExe -Force -ErrorAction Stop } catch {
+        # An older .old may still be running too: then step aside under a fresh name (the widget clears *.old).
         Remove-Item "$mcpExe.old" -Force -ErrorAction SilentlyContinue
-        Rename-Item $mcpExe "$mcpExe.old" -ErrorAction SilentlyContinue
+        $aside = if (Test-Path "$mcpExe.old") { $mcpExe -replace '\.exe$', ".$(Get-Date -Format HHmmss).exe.old" } else { "$mcpExe.old" }
+        Rename-Item $mcpExe $aside -ErrorAction SilentlyContinue
         Copy-Item $mcpNew $mcpExe -Force
     }
 }
