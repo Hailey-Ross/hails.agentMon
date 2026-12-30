@@ -56,7 +56,7 @@ function Invoke-Build([string[]]$cargoArgs) {
     Remove-Item $log -ErrorAction SilentlyContinue
 }
 # The gate tool first; the widget embeds it (build.rs), so its self-updates bring the gate tool along.
-Invoke-Build @('build', '--release', '-j', '4', '--bin', 'agentmon-run')
+Invoke-Build @('build', '--release', '-j', '4', '--bin', 'agentmon-run', '--bin', 'agentmon-mcp')
 $env:AGENTMON_EMBED_RUN = '1'
 Invoke-Build @('build', '--release', '-j', '4', '--bin', 'agentmon')
 Remove-Item Env:\AGENTMON_EMBED_RUN
@@ -73,6 +73,16 @@ if (Test-Path $runNew) {
         Remove-Item "$gateExe.old" -Force -ErrorAction SilentlyContinue
         Rename-Item $gateExe "$gateExe.old" -ErrorAction SilentlyContinue
         Copy-Item $runNew $gateExe -Force
+    }
+}
+# The mailbox bridge: a client may hold it open, so it is renamed aside the same way.
+$mcpNew = Join-Path $target 'release\agentmon-mcp.exe'
+$mcpExe = Join-Path $inst 'agentmon-mcp.exe'
+if (Test-Path $mcpNew) {
+    try { Copy-Item $mcpNew $mcpExe -Force -ErrorAction Stop } catch {
+        Remove-Item "$mcpExe.old" -Force -ErrorAction SilentlyContinue
+        Rename-Item $mcpExe "$mcpExe.old" -ErrorAction SilentlyContinue
+        Copy-Item $mcpNew $mcpExe -Force
     }
 }
 # The install folder on the user PATH, so every terminal and agent can call agentmon-run.

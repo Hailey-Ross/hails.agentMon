@@ -164,6 +164,8 @@ svg.ic { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-wid
 .split { display: grid; gap: 22px; grid-template-columns: minmax(0, 1.2fr) minmax(380px, 1fr); align-items: start; margin-top: 18px; }
 .picks { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); }
 .cards { display: grid; gap: 18px; grid-template-columns: repeat(auto-fill, minmax(400px, 1fr)); margin-top: 18px; }
+.kanban { display: grid; gap: 18px; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); align-items: start; margin-top: 18px; }
+.bcol { min-width: 0; }
 @media (max-width: 1150px) { .grid-home, .split { grid-template-columns: 1fr; } .detail { position: static !important; max-height: none !important; } }
 
 /* Avatar: a hex cell in the project's own hue, honey-warm */
@@ -401,3 +403,26 @@ html.app .topbar { user-select: none; background: color-mix(in oklab, var(--bg) 
 @media (min-height: 700px) { html.app .topbar { background: var(--bg); } }
 
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+
+/* Dashboard (the widget expanded, and the web dashboard) */
+html:not(.dash):not(.web) .dash-only { display: none; }
+.daynav { margin-left: auto; display: flex; gap: 14px; align-items: center; font-size: 12.5px; }
+.daynav b { font-family: var(--font-mono); font-weight: 600; }
+.dchart { display: grid; gap: 6px; margin-top: 14px; }
+.drow { display: grid; grid-template-columns: minmax(120px, 220px) 1fr; gap: 12px; align-items: center; }
+.dlabel { min-width: 0; display: grid; }
+.dlabel b { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dlabel small { font-size: 11px; color: var(--fg-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dbar { width: 100%; height: 16px; border-radius: 5px; background: var(--surface-2); display: block; }
+.daxis { height: 16px; }
+.dticks { position: relative; height: 14px; border-bottom: 1px solid var(--line); }
+.dticks span { position: absolute; transform: translateX(-50%); font: 10.5px var(--font-mono); color: var(--fg-3); }
+.dticks span:first-child { transform: none; }
+.transcript { display: grid; gap: 8px; margin-top: 10px; }
+.said.msg .msg-t { white-space: pre-wrap; overflow-wrap: anywhere; }
+.said.tool { font: 11.5px var(--font-mono); color: var(--fg-3); }
+@media (max-width: 620px) { .drow { grid-template-columns: 1fr; gap: 3px; } .daxis .dlabel { display: none; } }
+.transcript .said { display: block; -webkit-line-clamp: unset; overflow: visible; margin-top: 0; }
+@media (max-width: 480px) { .rail .nav { overflow-x: auto; scrollbar-width: none; } .rail .item { flex: 0 0 52px; } }
+
+.mail-ev { padding: 4px 2px; font-size: 12px; color: var(--fg-3); }

@@ -1,0 +1,340 @@
+//! The local mailbox between agents (Claude Code sessions and Codex), behind agentmon-mcp. One JSON file per peer
+//! and per message under `%LOCALAPPDATA%\agentMon\mail\`, written whole (temp file, then rename). Every register,
+//! send, ack and expiry also goes into an audit log (`mail\log.jsonl`, full bodies) that only the widget shows.
+//! Nothing here goes on the network.
+
+use serde_json::{json, Value};
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+
+pub const MAX_BODY: usize = 8 * 1024;
+pub const EXPIRES_MS: u64 = 24 * 3600 * 1000;
+pub const KINDS: [&str; 8] = ["question", "answer", "review_request", "handoff", "accepted", "declined", "blocked", "done"];
+const LOG_MAX: u64 = 4 << 20;
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+pub fn dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("AGENTMON_MAIL_DIR") {
+        return PathBuf::from(d);
+    }
+    std::env::var_os("LOCALAPPDATA").map_or_else(|| PathBuf::from("."), PathBuf::from).join("agentMon").join("mail")
+}
+
+fn peers_dir() -> PathBuf {
+    dir().join("peers")
+}
+
+fn msgs_dir() -> PathBuf {
+    dir().join("msgs")
+}
+
+/// A handle as a file name: letters, digits, `-` and `_` only.
+pub fn safe(s: &str) -> String {
+    s.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(64).collect()
+}
+
+fn write_whole(path: &PathBuf, v: &Value) -> Result<(), String> {
+    if let Some(p) = path.parent() {
+        fs::create_dir_all(p).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    fs::write(&tmp, v.to_string()).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+
+fn read(path: &PathBuf) -> Option<Value> {
+    fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+pub fn audit(event: &str, mut v: Value) {
+    let d = dir();
+    let _ = fs::create_dir_all(&d);
+    let log = d.join("log.jsonl");
+    if fs::metadata(&log).map(|m| m.len()).unwrap_or(0) > LOG_MAX {
+        let _ = fs::rename(&log, d.join("log.old.jsonl"));
+    }
+    v["event"] = json!(event);
+    v["at"] = json!(now());
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(log) {
+        let _ = writeln!(f, "{v}");
+    }
+}
+
+// ---------- peers ----------
+
+/// Who a caller is, worked out by the bridge from its process ancestry (never from message text).
+#[derive(Clone, Debug)]
+pub struct Me {
+    pub handle: String,
+    pub client: String,
+    pub name: String,
+    pub project: String,
+    pub cwd: String,
+    /// The claude.exe / codex.exe the bridge runs under, and its start time (a reused pid is a different peer).
+    pub anchor: u32,
+    pub anchor_started: u64,
+}
+
+pub fn save_peer(me: &Me) -> Result<(), String> {
+    let path = peers_dir().join(format!("{}.json", safe(&me.handle)));
+    let first = !path.exists();
+    let registered = read(&path).and_then(|v| v["registered"].as_u64()).unwrap_or_else(now);
+    write_whole(&path, &json!({ "handle": me.handle, "client": me.client, "name": me.name, "project": me.project, "cwd": me.cwd,
+        "anchor": me.anchor, "anchorStarted": me.anchor_started, "registered": registered, "last": now() }))?;
+    if first {
+        audit("register", json!({ "handle": me.handle, "client": me.client, "name": me.name, "project": me.project }));
+    }
+    Ok(())
+}
+
+/// A stored peer, if `handle` belongs to the same anchor process (so a session cannot speak as another).
+pub fn owns(handle: &str, anchor: u32, started: u64) -> bool {
+    read(&peers_dir().join(format!("{}.json", safe(handle)))).is_some_and(|v| v["anchor"].as_u64() == Some(anchor as u64) && v["anchorStarted"].as_u64() == Some(started))
+}
+
+fn norm(p: &str) -> String {
+    p.to_lowercase().replace('/', "\\").trim_end_matches('\\').to_string()
+}
+
+/// Two folders of the same work: the same folder, or one inside the other.
+pub fn related(a: &str, b: &str) -> bool {
+    let (a, b) = (norm(a), norm(b));
+    !a.is_empty() && !b.is_empty() && (a == b || a.starts_with(&(b.clone() + "\\")) || b.starts_with(&(a + "\\")))
+}
+
+/// Every peer seen in the last day, newest contact first, each with `pairs`: its counterparts (the other client's
+/// peers working in the same folder). `alive(anchor, started)` says whether its process still runs.
+pub fn peers(alive: impl Fn(u32, u64) -> bool) -> Vec<Value> {
+    let cutoff = now().saturating_sub(EXPIRES_MS);
+    let raw: Vec<Value> = fs::read_dir(peers_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| read(&e.path()))
+        .filter(|v| v["last"].as_u64().unwrap_or(0) >= cutoff)
+        .collect();
+    let mut out: Vec<Value> = raw
+        .iter()
+        .map(|v| {
+            let mut v = v.clone();
+            let cwd = v["cwd"].as_str().unwrap_or("").to_string();
+            let pairs: Vec<&Value> = raw.iter().filter(|o| o["client"] != v["client"] && related(&cwd, o["cwd"].as_str().unwrap_or(""))).map(|o| &o["handle"]).collect();
+            v["pairs"] = json!(pairs);
+            v["online"] = json!(alive(v["anchor"].as_u64().unwrap_or(0) as u32, v["anchorStarted"].as_u64().unwrap_or(0)));
+            if let Some(o) = v.as_object_mut() {
+                o.remove("anchor");
+                o.remove("anchorStarted");
+                o.remove("cwd");
+            }
+            v
+        })
+        .collect();
+    out.sort_by_key(|v| std::cmp::Reverse(v["last"].as_u64().unwrap_or(0)));
+    out
+}
+
+/// `to` as given, or for "counterpart" the one online peer paired with `me`.
+pub fn resolve(me: &str, to: &str, alive: impl Fn(u32, u64) -> bool) -> Result<String, String> {
+    if to != "counterpart" {
+        return Ok(to.to_string());
+    }
+    let all = peers(alive);
+    let mine = all.iter().find(|p| p["handle"] == me).map(|p| p["pairs"].clone()).unwrap_or(Value::Null);
+    let online: Vec<&str> = all.iter().filter(|p| p["online"] == true && mine.as_array().is_some_and(|a| a.contains(&p["handle"]))).filter_map(|p| p["handle"].as_str()).collect();
+    match online.as_slice() {
+        [one] => Ok(one.to_string()),
+        [] => Err("no counterpart online in this project; call peers".into()),
+        _ => Err(format!("several counterparts ({}); name one", online.join(", "))),
+    }
+}
+
+/// A peer's stored record (with its folder), for the bridge.
+pub fn stored(handle: &str) -> Option<Value> {
+    read(&peers_dir().join(format!("{}.json", safe(handle))))
+}
+
+fn peer_exists(handle: &str) -> bool {
+    peers_dir().join(format!("{}.json", safe(handle))).exists()
+}
+
+// ---------- messages ----------
+
+fn new_id() -> String {
+    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    format!("{}-{:06x}", n / 1_000_000, (n as u64 ^ (std::process::id() as u64) << 20) & 0xff_ffff)
+}
+
+fn messages() -> Vec<(PathBuf, Value)> {
+    let mut v: Vec<(PathBuf, Value)> = fs::read_dir(msgs_dir()).into_iter().flatten().flatten().filter_map(|e| read(&e.path()).map(|m| (e.path(), m))).collect();
+    v.sort_by_key(|(_, m)| m["created"].as_u64().unwrap_or(0));
+    v
+}
+
+/// Deletes expired messages (their bodies stay in the audit log).
+pub fn purge() {
+    let t = now();
+    for (p, m) in messages() {
+        if m["expires"].as_u64().unwrap_or(0) < t {
+            if fs::remove_file(&p).is_ok() {
+                audit("expired", json!({ "id": m["id"], "from": m["from"], "to": m["to"], "acked": m["acked"].is_u64() }));
+            }
+        }
+    }
+}
+
+pub fn send(me: &Me, to: &str, kind: &str, body: &str, retry_key: &str, reply_to: Option<&str>) -> Result<Value, String> {
+    if !KINDS.contains(&kind) {
+        return Err(format!("kind must be one of: {}", KINDS.join(", ")));
+    }
+    if body.trim().is_empty() || body.len() > MAX_BODY {
+        return Err(format!("body must be 1 to {MAX_BODY} bytes"));
+    }
+    if retry_key.trim().is_empty() || retry_key.len() > 128 {
+        return Err("retry_key is required (1 to 128 characters)".into());
+    }
+    if to == me.handle {
+        return Err("cannot send to yourself".into());
+    }
+    if !peer_exists(to) {
+        return Err(format!("no peer {to:?}; call peers for the list"));
+    }
+    let all = messages();
+    // A retry with the same key: the same content returns the first send, different content is refused.
+    if let Some((_, m)) = all.iter().find(|(_, m)| m["from"] == me.handle.as_str() && m["retryKey"] == retry_key) {
+        let same = m["to"] == to && m["kind"] == kind && m["body"] == body && m["replyTo"].as_str() == reply_to;
+        return if same { Ok(json!({ "id": m["id"], "thread": m["thread"], "expires": m["expires"], "duplicate": true })) } else { Err("retry_key reused with different content".into()) };
+    }
+    let thread = match reply_to {
+        Some(r) => all.iter().find(|(_, m)| m["id"] == r).map(|(_, m)| m["thread"].clone()).unwrap_or_else(|| json!(r)),
+        None => Value::Null,
+    };
+    let id = new_id();
+    let created = now();
+    let thread = if thread.is_null() { json!(id) } else { thread };
+    let m = json!({ "id": id, "thread": thread, "from": me.handle, "fromName": me.name, "fromClient": me.client, "project": me.project,
+        "to": to, "kind": kind, "body": body, "replyTo": reply_to, "retryKey": retry_key, "created": created, "expires": created + EXPIRES_MS, "acked": null });
+    write_whole(&msgs_dir().join(format!("{id}.json")), &m)?;
+    audit("send", json!({ "id": id, "thread": m["thread"], "from": me.handle, "fromName": me.name, "to": to, "kind": kind, "body": body, "replyTo": reply_to, "project": me.project }));
+    Ok(json!({ "id": id, "thread": m["thread"], "expires": m["expires"] }))
+}
+
+/// Pending (not acknowledged, not expired) messages for `handle`, oldest first.
+pub fn inbox(handle: &str, limit: usize) -> Vec<Value> {
+    let t = now();
+    messages()
+        .into_iter()
+        .map(|(_, m)| m)
+        .filter(|m| m["to"] == handle && m["acked"].is_null() && m["expires"].as_u64().unwrap_or(0) >= t)
+        .take(limit.clamp(1, 50))
+        .map(|mut m| {
+            m.as_object_mut().map(|o| o.remove("retryKey"));
+            m
+        })
+        .collect()
+}
+
+pub fn find(id: &str) -> Option<Value> {
+    read(&msgs_dir().join(format!("{}.json", safe(id))))
+}
+
+/// Marks a message to `handle` as seen. Acknowledging again changes nothing.
+pub fn ack(handle: &str, id: &str) -> Result<Value, String> {
+    let path = msgs_dir().join(format!("{}.json", safe(id)));
+    let mut m = read(&path).ok_or("no such message (expired or never sent)")?;
+    if m["to"] != handle {
+        return Err("that message is not addressed to you".into());
+    }
+    if m["acked"].is_null() {
+        m["acked"] = json!(now());
+        write_whole(&path, &m)?;
+        audit("ack", json!({ "id": id, "by": handle }));
+    }
+    Ok(json!({ "id": id, "acked": m["acked"] }))
+}
+
+/// For the widget's Mail page: peers and the newest audit entries (full bodies), newest first.
+pub fn overview(alive: impl Fn(u32, u64) -> bool, max: usize) -> Value {
+    let d = dir();
+    let mut lines: Vec<Value> = Vec::new();
+    for f in ["log.old.jsonl", "log.jsonl"] {
+        for l in fs::read_to_string(d.join(f)).unwrap_or_default().lines() {
+            if let Ok(v) = serde_json::from_str(l) {
+                lines.push(v);
+            }
+        }
+    }
+    lines.reverse();
+    lines.truncate(max);
+    let pending: Vec<Value> = messages().into_iter().filter(|(_, m)| m["acked"].is_null()).map(|(_, m)| json!({ "id": m["id"], "to": m["to"], "from": m["from"] })).collect();
+    json!({ "peers": peers(alive), "log": lines, "pending": pending })
+}
+
+/// Empties the mailbox (messages and peers); the audit log stays.
+pub fn clear() {
+    let _ = fs::remove_dir_all(msgs_dir());
+    let _ = fs::remove_dir_all(peers_dir());
+    audit("clear", json!({}));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    fn me(h: &str, anchor: u32) -> Me {
+        Me { handle: h.into(), client: "claude".into(), name: h.into(), project: "p".into(), cwd: "c".into(), anchor, anchor_started: 7 }
+    }
+
+    fn sandbox() -> std::sync::MutexGuard<'static, ()> {
+        let g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = std::env::temp_dir().join(format!("agentmon-mail-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        std::env::set_var("AGENTMON_MAIL_DIR", &d);
+        g
+    }
+
+    #[test]
+    fn a_message_goes_to_exactly_its_recipient_and_retries_are_one_copy() {
+        let _g = sandbox();
+        let (a, b, c) = (me("a", 1), me("b", 2), me("c", 3));
+        for p in [&a, &b, &c] {
+            save_peer(p).unwrap();
+        }
+        let first = send(&a, "b", "question", "phrase one", "k1", None).unwrap();
+        let again = send(&a, "b", "question", "phrase one", "k1", None).unwrap();
+        assert_eq!(first["id"], again["id"]);
+        assert!(send(&a, "b", "question", "changed", "k1", None).is_err());
+        assert_eq!(inbox("b", 10).len(), 1);
+        assert!(inbox("c", 10).is_empty());
+        assert!(ack("c", first["id"].as_str().unwrap()).is_err());
+        ack("b", first["id"].as_str().unwrap()).unwrap();
+        ack("b", first["id"].as_str().unwrap()).unwrap();
+        assert!(inbox("b", 10).is_empty());
+        let r = send(&b, "a", "answer", "phrase two", "k2", first["id"].as_str()).unwrap();
+        assert_eq!(r["thread"], first["thread"]);
+        assert!(send(&a, "nobody", "question", "x", "k3", None).is_err());
+        assert!(send(&a, "b", "chat", "x", "k4", None).is_err());
+        assert!(owns("a", 1, 7) && !owns("a", 2, 7) && !owns("a", 1, 8));
+        let x = Me { handle: "x".into(), client: "codex".into(), name: "x".into(), project: "p".into(), cwd: "C\\Sub".into(), anchor: 9, anchor_started: 7 };
+        save_peer(&x).unwrap();
+        let ps = peers(|_, _| true);
+        let pairs = |h: &str| ps.iter().find(|p| p["handle"] == h).unwrap()["pairs"].clone();
+        assert_eq!(pairs("x").as_array().unwrap().len(), 3);
+        assert_eq!(pairs("a"), json!(["x"]));
+        assert_eq!(resolve("a", "counterpart", |_, _| true).unwrap(), "x");
+        assert!(resolve("x", "counterpart", |_, _| true).is_err());
+        assert!(related("F:\\Work\\proj", "f:/work/proj/src") && !related("F:\\Work\\proj", "F:\\Work\\project"));
+        let log = overview(|_, _| true, 100);
+        assert!(log["log"].as_array().unwrap().iter().any(|l| l["body"] == "phrase two"));
+        let _ = fs::remove_dir_all(dir());
+    }
+}

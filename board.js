@@ -6,7 +6,7 @@
   const $ = (id) => document.getElementById(id);
   const view = $('view');
   const app = !!window.AGENTMON_APP && !!(window.ipc && window.ipc.postMessage);
-  const post = (m) => { if (app) window.ipc.postMessage(m); };
+  const post = (m) => { if (app) window.ipc.postMessage(m); else if (window.AGENTMON_WEB) window.AGENTMON_WEB(m); };
   let slow = null, slowStamp = '', live = null, shownView = '';
 
   // ---------- helpers ----------
@@ -965,7 +965,7 @@
     if (st.ready.length) parts.push(`<b>${st.ready.length}</b> ready for you`);
     const subCount = st.running.reduce((n, s) => n + (s.subagents || []).length, 0);
     if (subCount) parts.push(`<b>${subCount}</b> sub-agent${subCount === 1 ? '' : 's'}`);
-    if (st.agents.length) parts.push(`<b>${st.agents.length}</b> other agent${st.agents.length === 1 ? '' : 's'}`);
+    { const n = new Set(st.agents.map((a) => a.kind)).size; if (n) parts.push(`<b>${n}</b> other agent${n === 1 ? '' : 's'}`); }
     const done = Object.values(hive.cells).filter((c) => !c.sid).length;
     if (done) parts.push(`<b>${done}</b> cell${done === 1 ? '' : 's'} finished`);
     const short = [`<b>${st.running.length}</b> open`];
@@ -1022,19 +1022,56 @@
       ${av(s.project.name, 'sm')}
       <div class="row-main">
         <div class="row-top"><b>${esc(sessName(s))}</b>${s.st.key === 'busy' ? miniBee(s.id) : ''}${s.running ? tag(s.st.tone, label) : tag('plain', 'closed')}${subs.length ? tag('busy', subs.length + ' sub-agent' + (subs.length > 1 ? 's' : '')) : ''}${s.health && s.health.stuck ? tag(s.health.level === 'bad' ? 'bad' : 'warn', 'stuck?') : ''}<span class="when">${esc(ago(s.lastWrite))}</span></div>
-        <div class="sub"><a href="${projHref(s.project)}">${esc(s.project.name)}</a>${sub ? ' · ' + esc(sub) : ''}</div>
+        <div class="sub"><a href="${projHref(s.project)}">${esc(s.project.name)}</a>${sub ? ' · ' + esc(sub) : ''}${app && document.documentElement.classList.contains('dash') ? ` · <a href="#read/${esc(s.id)}">Read</a>` : ''}</div>
         ${health}
         ${s.turnV && s.turnV.frac != null ? etaBar(s.turnV, 'this turn ' + fmt(s.turnSecs)) : ''}
         ${tasks}
         ${subLines}
+        ${codexLine(s)}
         ${k ? `<div class="said kit"><span class="who">kitten</span>${esc(k.text)}</div>${kbar(k)}` : ''}
         ${s.lastPrompt ? `<div class="said you"><span class="who">you</span>${esc(s.lastPrompt)}</div>` : ''}
         ${s.lastSaid && !opts.short ? `<div class="said"><span class="who">claude</span>${esc(s.lastSaid)}</div>` : ''}
       </div></div>`;
   }
+  // The Codex conversation paired with this session through the agents' mailbox (same project folder).
+  function codexLine(s) {
+    if (!app || !mailbox || !s.running) return '';
+    const h = 'claude-' + String(s.id).replace(/[^a-z0-9]/gi, '').slice(0, 8);
+    const cx = mailbox.peers.filter((p) => p.client === 'codex' && (p.pairs || []).includes(h));
+    return cx.map((p) => `<div class="said sub"><span class="who">codex</span>${esc(p.name)} · ${p.online ? 'online' : 'offline'}</div>`).join('');
+  }
   const card = (key, tone, title, count, link, body, extra) =>
     `<section class="card" data-key="${key}" data-tone="${tone}"${extra || ''}><div class="card-h"><span class="dot"></span><h2>${esc(title)}</h2>${count != null ? `<span class="n">${count}</span>` : ''}${link || ''}</div>${body}</section>`;
   const rowsOr = (rows, empty) => (rows.length ? `<div class="rows">${rows.join('')}</div>` : `<div class="empty">${esc(empty)}</div>`);
+
+  // ---------- Day chart history (asked from the app one day at a time) ----------
+  let hist = null, histAt = 0, histAsked = '', histAskedAt = 0;
+  function wantDay(day) {
+    const want = day || '';
+    const today = hist && hist.days[0] === hist.day && (!want || want === hist.day);
+    const have = hist && (want ? hist.day === want : hist.day === hist.days[0]);
+    if (have && !(today && Date.now() - histAt > 60000)) return;
+    if (histAsked === want && Date.now() - histAskedAt < 5000) return;
+    histAsked = want; histAskedAt = Date.now();
+    post('history:' + want);
+  }
+
+  // ---------- Read a session (asked from the app; on this PC only) ----------
+  let tr = null, trAsked = '', trAskedAt = 0;
+  function wantTranscript(id) {
+    const fresh = tr && tr.id === id && Date.now() - tr.at < 15000;
+    if (fresh || (trAsked === id && Date.now() - trAskedAt < 5000)) return;
+    trAsked = id; trAskedAt = Date.now();
+    post('read:' + id);
+  }
+
+  // ---------- Agent mail (asked from the app; on this PC only) ----------
+  let mailbox = null, mailAt = 0, mailAskedAt = 0;
+  function wantMail() {
+    if (Date.now() - mailAt < 10000 || Date.now() - mailAskedAt < 4000) return;
+    mailAskedAt = Date.now();
+    post('mail');
+  }
 
   // ---------- views ----------
   const views = {
@@ -1068,6 +1105,93 @@
       return `<div class="head"><h1>Sessions</h1><p>Every open Claude Code window, what it is doing, and what you last said to it.${app ? ' Click one to bring its window to the front.' : ''}</p></div>
         <div class="cards">${cards.join('') || card('none', '', 'No open sessions', null, '', '<div class="empty">No Claude Code window is open.</div>')}</div>
         <div style="margin-top:22px">${card('closed', '', 'Closed in the last 3 days', closed.length, '', rowsOr(closed.map((s) => sessionRow(st, s, { short: true })), 'None.'))}</div>`;
+    },
+    // Your turn board: who waits on you first, then what runs, what just finished, what sits idle.
+    board(st) {
+      const recent = (s) => ms(s.lastWrite) < 2 * 3600e3;
+      const done = st.ready.filter(recent), idle = st.ready.filter((s) => !recent(s));
+      const asks = st.asks.map((s) => sessionRow(st, s, { short: true }))
+        .concat(st.kitten.filter((k) => k.mood === 'question').map((k) => `<div class="row bad" data-key="bq-${esc(k.name + k.text)}">${k.proj ? av(k.proj.name, 'sm') : ''}<div class="row-main"><div class="row-top"><b>${esc(k.text.replace(/^Question:\s*/i, ''))}</b><span class="when">${esc(ago(k.time))}</span></div><div class="sub">Asking you · ${esc(k.name || 'kitten')}</div></div></div>`));
+      const col = (key, tone, title, rows, empty) => `<div class="bcol">${card('b-' + key, tone, title, rows.length || null, '', rowsOr(rows, empty))}</div>`;
+      return `<div class="head"><h1>Your turn</h1><p>Anything waiting on you comes first.${app ? ' Click a session to bring its window to the front.' : ''}</p></div>
+        <div class="kanban">
+          ${col('turn', asks.length ? 'bad' : '', 'Your turn', asks, 'Nothing is waiting on you.')}
+          ${col('work', st.busy.length ? 'busy' : '', 'Working', st.busy.map((s) => sessionRow(st, s, { short: true })), 'Nothing is running.')}
+          ${col('done', done.length ? 'ready' : '', 'Done', done.map((s) => sessionRow(st, s, { short: true })), 'Nothing finished in the last 2 hours.')}
+          ${col('idle', '', 'Idle', idle.map((s) => sessionRow(st, s, { short: true })), 'No idle sessions.')}
+        </div>`;
+    },
+    // Day chart: each session's state minute by minute (asking you / working / ready), one day at a time, 30 days kept.
+    day(st, arg) {
+      wantDay(arg);
+      const head = `<div class="head"><h1>Day chart</h1><p>When each agent was working, waiting on you or ready, minute by minute. The last 30 days are kept.</p></div>`;
+      if (!hist) return head + card('day-none', '', 'Loading', null, '', '<div class="empty">Reading the history.</div>');
+      if (!hist.day) return head + card('day-none', '', 'No history yet', null, '', '<div class="empty">agentMon records a line every minute while it runs. Check back in a few minutes.</div>');
+      const i = hist.days.indexOf(hist.day);
+      const nav = `<div class="daynav">${i < hist.days.length - 1 ? `<a class="link" href="#day/${hist.days[i + 1]}">&larr; ${esc(hist.days[i + 1])}</a>` : '<span></span>'}<b>${esc(hist.day)}</b>${i > 0 ? `<a class="link" href="#day/${hist.days[i - 1]}">${esc(hist.days[i - 1])} &rarr;</a>` : '<span></span>'}</div>`;
+      const start = new Date(hist.day + 'T00:00:00').getTime();
+      const rows = new Map();
+      for (const l of hist.lines) {
+        const m = Math.floor((l.t - start) / 60000);
+        if (m < 0 || m >= 1440) continue;
+        for (const [id, name, leaf, s] of l.s) {
+          if (!rows.has(id)) rows.set(id, { label: name || leaf, leaf, mins: new Map() });
+          const r = rows.get(id);
+          if (name) r.label = name;
+          r.mins.set(m, s);
+        }
+      }
+      const tone = { a: 'var(--bad)', b: 'var(--busy)', r: 'var(--ready)' };
+      const bars = [...rows.entries()].map(([id, r]) => {
+        const runs = [];
+        let cur = null;
+        for (const m of [...r.mins.keys()].sort((a, b) => a - b)) {
+          const s = r.mins.get(m);
+          if (cur && cur.s === s && m - cur.end <= 2) cur.end = m + 1;
+          else { cur = { s, from: m, end: m + 1 }; runs.push(cur); }
+        }
+        const busy = runs.filter((x) => x.s === 'b').reduce((a, x) => a + x.end - x.from, 0);
+        const rects = runs.map((x) => `<rect x="${x.from}" y="0" width="${x.end - x.from}" height="10" fill="${tone[x.s]}" opacity="${x.s === 'r' ? 0.35 : 1}"/>`).join('');
+        return `<div class="drow" data-key="d-${esc(id)}"><div class="dlabel"><b>${esc(r.label)}</b><small>${esc(r.leaf)} · ${fmt(busy * 60)} working</small></div><svg class="dbar" viewBox="0 0 1440 10" preserveAspectRatio="none">${rects}</svg></div>`;
+      });
+      const axis = `<div class="drow daxis"><div class="dlabel"></div><div class="dticks">${[0, 3, 6, 9, 12, 15, 18, 21].map((h) => `<span style="left:${(h / 24) * 100}%">${h}:00</span>`).join('')}</div></div>`;
+      const key = `<div class="tags">${tag('bad', 'asking you')}${tag('busy', 'working')}${tag('ready', 'ready')}</div>`;
+      return head + card('day', '', 'Sessions', rows.size || null, nav, key + (bars.length ? `<div class="dchart">${axis}${bars.join('')}</div>` : '<div class="empty">No sessions were open that day.</div>'));
+    },
+    // Mail: the agents' mailbox (agentmon-mcp), for review. The full log, bodies included; on this PC only.
+    mail() {
+      const head = `<div class="head"><h1>Agent mail</h1><p>Messages between agents on this PC (Claude Code sessions and Codex), kept for your review. Message bodies stay on this PC.</p></div>`;
+      if (!app) return head + card('mail-none', '', 'Not on the web', null, '', '<div class="empty">The mail log stays on the PC.</div>');
+      wantMail();
+      if (!mailbox) return head + card('mail-none', '', 'Loading', null, '', '<div class="empty">Reading the mailbox.</div>');
+      const iso = (t) => new Date(t).toISOString();
+      const names = new Map(mailbox.peers.map((p) => [p.handle, p.name]));
+      const who = (h, n) => esc(n || names.get(h) || h);
+      const peers = mailbox.peers.map((p) => `<div class="row ${p.online ? 'ready' : ''}" data-key="mp-${esc(p.handle)}"><div class="row-main"><div class="row-top"><b>${esc(p.name)}</b>${tag(p.online ? 'ready' : 'plain', p.online ? 'online' : 'offline')}<span class="when">${esc(ago(iso(p.last)))}</span></div><div class="sub">${esc(p.client)} · ${esc(p.project)} · <span class="mono-line">${esc(p.handle)}</span></div></div></div>`);
+      const pending = new Set(mailbox.pending.map((m) => m.id));
+      const log = mailbox.log.map((e, i) => {
+        const when = `<span class="when">${esc(ago(iso(e.at)))}</span>`;
+        if (e.event === 'send') return `<div class="row ${pending.has(e.id) ? 'busy' : ''}" data-key="ml-${i}"><div class="row-main"><div class="row-top"><b>${who(e.from, e.fromName)} &rarr; ${who(e.to)}</b>${tag(e.kind === 'blocked' || e.kind === 'declined' ? 'bad' : e.kind === 'done' || e.kind === 'accepted' ? 'ready' : 'plain', e.kind.replace('_', ' '))}${pending.has(e.id) ? tag('busy', 'unread') : ''}${when}</div><div class="sub">${esc(e.project || '')} · thread ${esc(String(e.thread).slice(-6))}${e.replyTo ? ' · reply' : ''}</div><div class="said msg"><div class="msg-t">${esc(e.body)}</div></div></div></div>`;
+        const what = e.event === 'register' ? `${who(e.handle, e.name)} joined (${esc(e.client)}, ${esc(e.project)})` : e.event === 'ack' ? `${who(e.by)} read a message` : e.event === 'expired' ? `A message from ${who(e.from)} to ${who(e.to)} expired${e.acked ? '' : ' unread'}` : e.event === 'clear' ? 'Mailbox cleared' : esc(e.event);
+        return `<div class="sub mail-ev" data-key="ml-${i}">${what} · ${esc(ago(iso(e.at)))}</div>`;
+      });
+      return head + `<div class="grid-home"><div class="col">
+          ${card('mail-log', mailbox.pending.length ? 'busy' : '', 'Log', mailbox.log.length || null, '<button class="link" id="mail-clear" title="Delete waiting messages and the peer list; the log stays">Clear mailbox</button>', log.length ? `<div class="rows">${log.join('')}</div>` : '<div class="empty">No mail yet.</div>')}
+        </div><div class="col">
+          ${card('mail-peers', '', 'Agents', mailbox.peers.length || null, '', rowsOr(peers, 'No agent has joined the mailbox in the last day.'))}
+        </div></div>`;
+    },
+    read(st, arg) {
+      const s = st.sessions.find((x) => x.id === arg);
+      const head = `<div class="head"><h1>${esc(s ? sessName(s) : 'Session')}</h1><p>${s ? esc(s.project.name) + ' · ' : ''}The latest turns of this session, read-only. Tool output and thinking are left out.</p></div>`;
+      if (!app) return head + card('read-none', '', 'Not on the web', null, '', '<div class="empty">Conversations stay on the PC.</div>');
+      wantTranscript(arg);
+      if (!tr || tr.id !== arg) return head + card('read-none', '', 'Loading', null, '', '<div class="empty">Reading the transcript.</div>');
+      if (tr.error) return head + card('read-none', 'warn', 'Not found', null, '', `<div class="empty">${esc(tr.error)}</div>`);
+      const items = tr.items.map((x, i) => x.who === 'tool'
+        ? `<div class="said tool" data-key="r-${i}"><span class="who">tool</span>${esc(x.text)}</div>`
+        : `<div class="said ${x.who === 'you' ? 'you' : ''} msg" data-key="r-${i}"><span class="who">${x.who}</span><div class="msg-t">${esc(x.text)}</div></div>`);
+      return head + card('read', '', 'Conversation', tr.items.length, '<a class="link" href="#sessions">All sessions</a>', (tr.cut ? '<div class="hint">Only the latest turns are shown.</div>' : '') + `<div class="transcript">${items.join('') || '<div class="empty">No turns yet.</div>'}</div>`);
     },
     projects(st, arg) {
       const sel = st.projects.find((p) => p.name === arg) || st.projects[0];
@@ -1118,17 +1242,23 @@
   function othersCard(st) {
     if (!st.agents.length && !st.jobs.length) return '';
     const now = Date.now();
-    const agentRows = st.agents.map((a) => {
-      const active = a.cpuAt && now - a.cpuAt < 120000;
-      return `<div class="row ${active ? 'busy' : 'ready'}${app ? ' focusable' : ''}" data-key="ag-${a.pid}"${app ? ` data-pid="${a.pid}" data-hint="" title="Click to bring its window to the front"` : ''}>
-        <span class="av sm neutral" aria-hidden="true">${esc(a.kind.slice(0, 2))}</span><div class="row-main">
-        <div class="row-top"><b>${esc(a.kind)}</b>${tag(active ? 'busy' : 'ready', active ? 'working' : 'quiet')}<span class="when">${a.started ? esc(fmt((now - a.started) / 1000)) : ''}</span></div>
-        <div class="sub">process ${a.pid}</div></div></div>`;
+    // One row per kind: an editor extension (Codex in VS Code) starts a copy in every editor window.
+    const kinds = new Map();
+    for (const a of st.agents) (kinds.get(a.kind) || kinds.set(a.kind, []).get(a.kind)).push(a);
+    const agentRows = [...kinds].map(([kind, list]) => {
+      const busy = list.filter((a) => a.cpuAt && now - a.cpuAt < 120000);
+      const a = busy[0] || list[0];
+      const oldest = Math.min(...list.map((x) => x.started || now));
+      const sub = list.length > 1 ? `${list.length} processes${busy.length ? ` · ${busy.length} working` : ''}` : `process ${a.pid}`;
+      return `<div class="row ${busy.length ? 'busy' : 'ready'}${app ? ' focusable' : ''}" data-key="ag-${esc(kind)}"${app ? ` data-pid="${a.pid}" data-hint="" title="Click to bring its window to the front"` : ''}>
+        <span class="av sm neutral" aria-hidden="true">${esc(kind.slice(0, 2))}</span><div class="row-main">
+        <div class="row-top"><b>${esc(kind)}</b>${tag(busy.length ? 'busy' : 'ready', busy.length ? 'working' : 'quiet')}<span class="when">${esc(fmt((now - oldest) / 1000))}</span></div>
+        <div class="sub">${sub}</div></div></div>`;
     });
     const jobRows = st.jobs.map((j) => `<div class="row ${j.needs ? 'warn' : 'busy'}" data-key="jb-${esc(j.id)}"><div class="row-main">
         <div class="row-top"><b>${esc(j.detail || 'Background job')}</b>${tag(j.needs ? 'warn' : 'plain', j.state || 'running')}<span class="when">${esc(ago(j.updated))}</span></div>
         ${j.needs ? `<div class="said kit"><span class="who">needs you</span>${esc(j.needs)}</div>` : ''}</div></div>`);
-    return card('others', jobRows.some((r) => r.includes('needs you')) ? 'warn' : '', 'Other agents and jobs', st.agents.length + st.jobs.length, '',
+    return card('others', jobRows.some((r) => r.includes('needs you')) ? 'warn' : '', 'Other agents and jobs', kinds.size + st.jobs.length, '',
       `<div class="rows">${agentRows.join('')}${jobRows.join('')}</div>`);
   }
 
@@ -1381,6 +1511,8 @@
     const waiting = st.ready.length + st.asks.length;
     const cs = $('c-sessions');
     cs.hidden = !waiting; cs.textContent = waiting; cs.className = 'badge' + (st.asks.length ? ' bad' : '');
+    const cb = $('c-board'), turn = st.asks.length + st.kitten.filter((k) => k.mood === 'question').length;
+    cb.hidden = !turn; cb.textContent = turn;
     const fails = st.needs.filter((n) => n.tone === 'bad' && n.url).length;
     const cp = $('c-prs');
     cp.hidden = !fails; cp.textContent = fails;
@@ -1459,6 +1591,20 @@
   // The app pushes both tiers in (agentMonSlow once a minute, agentMonLive on every change); nothing polls.
   const fresh = () => { if (covered) staleWhileCovered = true; else render(false); };
   window.agentMonLive = (snapshot) => { live = snapshot; fresh(); };
+  window.agentMonMail = (m) => {
+    mailbox = m; mailAt = Date.now();
+    const b = $('c-mail');
+    if (b) { b.hidden = !m.pending.length; b.textContent = m.pending.length; }
+    if (route().v === 'mail') render(true);
+  };
+  document.addEventListener('click', (e) => {
+    const c = e.target.closest('#mail-clear');
+    if (!c) return;
+    if (c.dataset.armed) { post('mail-clear'); toast('Mailbox cleared; the log stays'); delete c.dataset.armed; }
+    else { c.dataset.armed = '1'; c.textContent = 'Sure?'; setTimeout(() => { delete c.dataset.armed; c.textContent = 'Clear mailbox'; }, 4000); }
+  });
+  window.agentMonTranscript = (r) => { tr = Object.assign(r, { at: Date.now() }); if (route().v === 'read') render(true); };
+  window.agentMonHistory = (h) => { hist = h; histAt = Date.now(); if (route().v === 'day') render(true); };
   window.agentMonSlow = (data) => { slow = data; slowStamp = data.generated; fresh(); };
   window.agentMonCovered = (c) => {
     covered = c;
@@ -1508,6 +1654,30 @@
     const setPinned = (v) => { pinned = v; showPin(); post('pin:' + (v ? 1 : 0)); };
     showPin();
     pin.addEventListener('click', () => setPinned(!pinned));
+    // Dashboard: a setting shows the Expand button; the window grows into the dashboard and back, each with its own place.
+    let dash = !!window.AGENTMON_DASH, dashOn = localStorage.getItem('am-dash') === '1';
+    const dbtn = $('w-dash');
+    const showDash = () => {
+      document.documentElement.classList.toggle('dash', dash);
+      dbtn.hidden = !dashOn && !dash;
+      dbtn.setAttribute('aria-pressed', dash);
+      dbtn.title = dash ? 'Back to the widget' : 'Expand into the dashboard';
+    };
+    const setDash = (v) => { dash = v; showDash(); post('dash:' + (v ? 1 : 0)); render(true); };
+    showDash();
+    dbtn.addEventListener('click', () => setDash(!dash));
+    // Web dashboard push (orchestrate.hails.app): off until turned on; the PC is approved once on the site with a code.
+    let webPush = window.AGENTMON_WEBPUSH || { push: false, state: 'off' };
+    const webPushHint = () => !webPush.push ? 'orchestrate.hails.app' : webPush.state === 'on' ? 'sending' : webPush.code ? 'approve code ' + webPush.code : webPush.note || 'connecting';
+    window.agentMonWebPush = (s) => {
+      const was = webPush; webPush = s;
+      if (s.push && s.code && s.code !== was.code) toast('Approve this PC on orchestrate.hails.app with code ' + s.code);
+      else if (s.push !== was.push) toast(s.push ? 'Web dashboard on: connecting to orchestrate.hails.app' : 'Web dashboard off: nothing is sent');
+    };
+    setInterval(() => { if (webPush.push && webPush.state !== 'on') post('webpush:?'); }, 15000);
+    // The Mail badge: unread agent mail, checked every 30 s.
+    post('mail');
+    setInterval(() => post('mail'), 30000);
     $('w-min').addEventListener('click', () => post('min'));
     $('w-close').addEventListener('click', () => post('close'));
     $('grip').addEventListener('mousedown', (e) => { if (e.button === 0) { e.preventDefault(); post('resize:se'); } });
@@ -1535,6 +1705,8 @@
       const item = (act, label, o) => `<button role="menuitem" data-act="${act}" class="${o && o.on ? 'on' : ''}"><i class="${o && o.check ? 'chk' : ''}"></i><span>${label}</span>${o && o.hint ? `<small>${o.hint}</small>` : ''}</button>`;
       menu.innerHTML =
         item('pin', 'Always on top', { check: true, on: pinned }) +
+        item('dash-setting', 'Dashboard', { check: true, on: dashOn, hint: 'Expand button' }) +
+        item('webpush', 'Web dashboard', { check: true, on: webPush.push, hint: esc(webPushHint()) }) +
         '<hr><div class="ctx-h">Window size</div>' +
         SIZES.map(([n, w, h]) => item('size:' + w + 'x' + h, n, { check: true, on: Math.abs(iw - w) < 12 && Math.abs(ih - h) < 12, hint: w + ' × ' + h })).join('') +
         item('resize', 'Resize by dragging', { hint: 'or the corner grip' }) +
@@ -1562,6 +1734,12 @@
       const act = b.dataset.act;
       closeMenu();
       if (act === 'pin') setPinned(!pinned);
+      else if (act === 'webpush') post('webpush:' + (webPush.push ? 0 : 1));
+      else if (act === 'dash-setting') {
+        dashOn = !dashOn; localStorage.setItem('am-dash', dashOn ? '1' : '0');
+        if (!dashOn && dash) setDash(false); else showDash();
+        toast(dashOn ? 'Dashboard on: use the Expand button at the top' : 'Dashboard off');
+      }
       else if (act.startsWith('size:')) post(act);
       else if (act === 'resize') post('resize:se');
       else if (act.startsWith('theme:')) { localStorage.setItem('am-theme', act.slice(6)); applyTheme(); }

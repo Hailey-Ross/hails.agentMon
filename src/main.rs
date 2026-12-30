@@ -10,12 +10,17 @@
 #![windows_subsystem = "windows"]
 
 mod crash;
+mod dashboard;
 mod focus;
 mod gate;
 mod gpu;
+mod history;
 mod live;
+#[allow(dead_code)] // shared with the bridge, which uses the rest
+mod mail;
 mod report;
 mod scan;
+mod transcript;
 mod update;
 
 use std::borrow::Cow;
@@ -40,6 +45,8 @@ use wry::{MemoryUsageLevel, WebContext, WebViewBuilder, WebViewBuilderExtWindows
 const INDEX: &str = include_str!("../index.html");
 const BOARD_JS: &str = include_str!("../board.js");
 const BOARD_CSS: &str = include_str!("../board.css");
+const THEME_JS: &str = include_str!("../theme.js");
+const WEB_JS: &str = include_str!("../web.js");
 const FONTS: [(&str, &[u8]); 3] = [
     ("/fonts/bricolage-grotesque-latin.woff2", include_bytes!("../fonts/bricolage-grotesque-latin.woff2")),
     ("/fonts/figtree-latin.woff2", include_bytes!("../fonts/figtree-latin.woff2")),
@@ -59,6 +66,8 @@ enum UserEvent {
     Close,
     Pin(bool),
     Size(f64, f64),
+    /// Grow into the dashboard (true) or back to the widget (false); each keeps its own place and size.
+    Dash(bool),
     /// A live-tier snapshot (JSON) for the page.
     Live(String),
     /// A slow-tier scan (JSON) for the page.
@@ -74,6 +83,14 @@ enum UserEvent {
     UpdateNote(String),
     /// Swap the staged update in and restart.
     UpdateNow,
+    /// One day of the Day chart's history (JSON).
+    History(String),
+    /// The end of one session's transcript (JSON), for Read a session.
+    Transcript(String),
+    /// The web dashboard push's state (JSON), after the user turned it on or off or asked.
+    WebPush(String),
+    /// The agents' mailbox for the Mail page: peers, pending, the audit log (JSON).
+    Mail(String),
     /// A short note for the page (the result of a queue action).
     Note(String),
     /// The window is fully covered (true) or can be seen again (false).
@@ -195,10 +212,19 @@ fn start_scanner(wake: mpsc::Receiver<()>, proxy: EventLoopProxy<UserEvent>) {
 fn start_live(proxy: EventLoopProxy<UserEvent>, actions: mpsc::Receiver<String>) {
     thread::spawn(move || {
         let mut w = live::Watcher::new();
+        let mut last = String::new();
+        let mut next_minute = Instant::now();
         loop {
             if let Some(snapshot) = w.poll() {
+                last.clone_from(&snapshot);
                 if proxy.send_event(UserEvent::Live(snapshot)).is_err() {
                     return;
+                }
+            }
+            if Instant::now() >= next_minute && !last.is_empty() {
+                next_minute = Instant::now() + Duration::from_secs(60);
+                if let Ok(v) = serde_json::from_str::<Value>(&last) {
+                    history::record(&v);
                 }
             }
             match actions.recv_timeout(LIVE_EVERY) {
@@ -273,6 +299,8 @@ fn serve(req: &Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
         "/" | "/index.html" => (Cow::Borrowed(INDEX.as_bytes()), "text/html; charset=utf-8"),
         "/board.js" => (Cow::Borrowed(BOARD_JS.as_bytes()), "text/javascript; charset=utf-8"),
         "/board.css" => (Cow::Borrowed(BOARD_CSS.as_bytes()), "text/css; charset=utf-8"),
+        "/theme.js" => (Cow::Borrowed(THEME_JS.as_bytes()), "text/javascript; charset=utf-8"),
+        "/web.js" => (Cow::Borrowed(WEB_JS.as_bytes()), "text/javascript; charset=utf-8"),
         p => match FONTS.iter().find(|(n, _)| *n == p) {
             Some((_, b)) => (Cow::Borrowed(*b), "font/woff2"),
             None => return Response::builder().status(StatusCode::NOT_FOUND).body(Cow::Borrowed(&b""[..])).unwrap(),
@@ -316,6 +344,8 @@ fn main() {
     start_live(proxy.clone(), action_rx);
     start_updater(proxy.clone(), update_rx);
     start_reports();
+    let latest = std::sync::Arc::new(std::sync::Mutex::new(dashboard::Latest::default()));
+    dashboard::start(latest.clone());
 
     let state_path = dir.join("window.json");
     let mut state = load_state(&state_path);
@@ -358,7 +388,9 @@ fn main() {
         .with_default_context_menus(false)
         .with_background_color((20, 16, 10, 255))
         .with_initialization_script(&format!(
-            "window.AGENTMON_APP = true; window.AGENTMON_PINNED = {pinned}; window.AGENTMON_VERSION = {}; window.AGENTMON_REPORTS = {};",
+            "window.AGENTMON_APP = true; window.AGENTMON_PINNED = {pinned}; window.AGENTMON_DASH = {}; window.AGENTMON_WEBPUSH = {}; window.AGENTMON_VERSION = {}; window.AGENTMON_REPORTS = {};",
+            state["dash"].as_bool().unwrap_or(false),
+            dashboard::status(),
             js_str(&update::label()),
             {
                 let s = report::settings();
@@ -374,6 +406,8 @@ fn main() {
                 "close" => Some(UserEvent::Close),
                 "pin:1" => Some(UserEvent::Pin(true)),
                 "pin:0" => Some(UserEvent::Pin(false)),
+                "dash:1" => Some(UserEvent::Dash(true)),
+                "dash:0" => Some(UserEvent::Dash(false)),
                 "resize:n" => Some(UserEvent::Resize(ResizeDirection::North)),
                 "resize:s" => Some(UserEvent::Resize(ResizeDirection::South)),
                 "resize:e" => Some(UserEvent::Resize(ResizeDirection::East)),
@@ -404,6 +438,33 @@ fn main() {
                 m => {
                     if let Some(p) = m.strip_prefix("perf:") {
                         let _ = std::fs::write(gate::dir().join("perf.txt"), p);
+                        None
+                    } else if let Some(day) = m.strip_prefix("history:") {
+                        let (day, p) = (day.to_string(), ipc_proxy.clone());
+                        thread::spawn(move || {
+                            let _ = p.send_event(UserEvent::History(history::read(&day)));
+                        });
+                        None
+                    } else if let Some(on) = m.strip_prefix("webpush:") {
+                        if on != "?" {
+                            dashboard::set_push(on == "1");
+                        }
+                        Some(UserEvent::WebPush(dashboard::status().to_string()))
+                    } else if m == "mail" || m == "mail-clear" {
+                        let (clear, p) = (m == "mail-clear", ipc_proxy.clone());
+                        thread::spawn(move || {
+                            if clear {
+                                mail::clear();
+                            }
+                            let alive = |pid: u32, started: u64| live::started_ms(pid) == Some(started);
+                            let _ = p.send_event(UserEvent::Mail(mail::overview(alive, 400).to_string()));
+                        });
+                        None
+                    } else if let Some(id) = m.strip_prefix("read:") {
+                        let (id, p) = (id.to_string(), ipc_proxy.clone());
+                        thread::spawn(move || {
+                            let _ = p.send_event(UserEvent::Transcript(transcript::read(&id)));
+                        });
                         None
                     } else if let Some(url) = m.strip_prefix("open:") {
                         open_external(url);
@@ -483,6 +544,26 @@ fn main() {
                 state["pinned"] = json!(on);
                 save_state(&state_path, &mut state, &window);
             }
+            Event::UserEvent(UserEvent::Dash(on)) => {
+                if state["dash"].as_bool().unwrap_or(false) != on {
+                    // Park this mode's place and size, then take the other mode's (a first dashboard fills most of the monitor).
+                    let here = json!({ "x": state["x"], "y": state["y"], "w": state["w"], "h": state["h"] });
+                    let there = state["other"].take();
+                    state["other"] = here;
+                    state["dash"] = json!(on);
+                    let rect = (there["x"].as_i64(), there["y"].as_i64(), there["w"].as_u64(), there["h"].as_u64());
+                    if let (Some(x), Some(y), Some(w), Some(h)) = rect {
+                        window.set_inner_size(PhysicalSize::new(w as u32, h as u32));
+                        window.set_outer_position(PhysicalPosition::new(x as i32, y as i32));
+                    } else if let Some(m) = window.current_monitor() {
+                        let (mp, ms) = (m.position(), m.size());
+                        let (w, h) = (ms.width * 4 / 5, ms.height * 4 / 5);
+                        window.set_inner_size(PhysicalSize::new(w, h));
+                        window.set_outer_position(PhysicalPosition::new(mp.x + (ms.width - w) as i32 / 2, mp.y + (ms.height - h) as i32 / 2));
+                    }
+                    save_state(&state_path, &mut state, &window);
+                }
+            }
             Event::UserEvent(UserEvent::Size(w, h)) => {
                 window.set_inner_size(LogicalSize::new(w, h));
                 // Keep the whole window on its monitor after it grows.
@@ -496,13 +577,23 @@ fn main() {
                 }
                 save_at = Some(Instant::now() + SAVE_DELAY);
             }
+            Event::UserEvent(UserEvent::Mail(s)) => js(format!("window.agentMonMail && window.agentMonMail({s})")),
+            Event::UserEvent(UserEvent::WebPush(s)) => js(format!("window.agentMonWebPush && window.agentMonWebPush({s})")),
+            Event::UserEvent(UserEvent::Transcript(r)) => js(format!("window.agentMonTranscript && window.agentMonTranscript({r})")),
+            Event::UserEvent(UserEvent::History(h)) => js(format!("window.agentMonHistory && window.agentMonHistory({h})")),
             Event::UserEvent(UserEvent::Live(snapshot)) => {
+                latest.lock().unwrap_or_else(|e| e.into_inner()).live = Some(snapshot.clone());
                 if !hidden {
                     js(format!("window.agentMonLive && window.agentMonLive({snapshot})"));
                 }
                 last_live = Some(snapshot);
             }
             Event::UserEvent(UserEvent::Slow(data)) => {
+                {
+                    let mut l = latest.lock().unwrap_or_else(|e| e.into_inner());
+                    l.slow = Some(data.clone());
+                    l.slow_rev += 1;
+                }
                 if !hidden {
                     js(format!("window.agentMonSlow && window.agentMonSlow({data})"));
                 }

@@ -135,7 +135,7 @@ pub fn clean_up() {
         if let Some(rd) = exe.parent().and_then(|d| std::fs::read_dir(d).ok()) {
             for e in rd.flatten() {
                 let n = e.file_name().to_string_lossy().to_lowercase();
-                if n.starts_with("agentmon-run.") && n.ends_with(".old") {
+                if (n.starts_with("agentmon-run.") || n.starts_with("agentmon-mcp.")) && n.ends_with(".old") {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
@@ -146,6 +146,8 @@ pub fn clean_up() {
 /// The agentmon-run.exe built with this widget (empty in a plain dev build; CI and tools/rebuild-install.ps1 build
 /// it first and embed it, see build.rs).
 const GATE_TOOL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/agentmon-run.exe"));
+/// The agents' mailbox bridge (agentmon-mcp.exe), embedded the same way.
+const MAIL_TOOL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/agentmon-mcp.exe"));
 
 /// Put the embedded agentmon-run.exe next to the widget when the one there differs or is missing, so a widget
 /// update brings the gate tool along. A running agentmon-run (an agent waiting in the queue) is renamed aside; it
@@ -156,27 +158,33 @@ pub fn install_gate_tool() -> Result<Option<String>, String> {
     }
     let exe = exe_path()?;
     let dir = exe.parent().ok_or("no install folder")?;
-    Ok(install_into(dir, GATE_TOOL)?.then(|| format!("installed agentmon-run.exe from agentMon {}", label())))
+    let mut done = Vec::new();
+    for (name, bytes) in [("agentmon-run", GATE_TOOL), ("agentmon-mcp", MAIL_TOOL)] {
+        if !bytes.is_empty() && install_into(dir, name, bytes)? {
+            done.push(format!("{name}.exe"));
+        }
+    }
+    Ok((!done.is_empty()).then(|| format!("installed {} from agentMon {}", done.join(" and "), label())))
 }
 
-fn install_into(dir: &Path, tool: &[u8]) -> Result<bool, String> {
-    let run = dir.join("agentmon-run.exe");
+fn install_into(dir: &Path, name: &str, tool: &[u8]) -> Result<bool, String> {
+    let run = dir.join(format!("{name}.exe"));
     if std::fs::read(&run).is_ok_and(|b| b == tool) {
         return Ok(false);
     }
-    let new = dir.join("agentmon-run.exe.new");
-    std::fs::write(&new, tool).map_err(|e| format!("could not write agentmon-run.exe: {e}"))?;
+    let new = dir.join(format!("{name}.exe.new"));
+    std::fs::write(&new, tool).map_err(|e| format!("could not write {name}.exe: {e}"))?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-    let old = dir.join(format!("agentmon-run.{stamp}.old"));
+    let old = dir.join(format!("{name}.{stamp}.old"));
     let had = run.exists();
     if had {
-        std::fs::rename(&run, &old).map_err(|e| format!("could not move the old agentmon-run.exe aside: {e}"))?;
+        std::fs::rename(&run, &old).map_err(|e| format!("could not move the old {name}.exe aside: {e}"))?;
     }
     if let Err(e) = std::fs::rename(&new, &run) {
         if had {
             let _ = std::fs::rename(&old, &run);
         }
-        return Err(format!("could not put agentmon-run.exe in place: {e}"));
+        return Err(format!("could not put {name}.exe in place: {e}"));
     }
     let _ = std::fs::remove_file(&old);
     Ok(true)
@@ -250,12 +258,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let run = dir.join("agentmon-run.exe");
-        assert!(install_into(&dir, b"one").unwrap());
+        assert!(install_into(&dir, "agentmon-run", b"one").unwrap());
         assert_eq!(std::fs::read(&run).unwrap(), b"one");
-        assert!(!install_into(&dir, b"one").unwrap());
+        assert!(!install_into(&dir, "agentmon-run", b"one").unwrap());
         // A running agentmon-run cannot be overwritten, only renamed: hold it open the way Windows does.
         let held = std::fs::File::open(&run).unwrap();
-        assert!(install_into(&dir, b"two").unwrap());
+        assert!(install_into(&dir, "agentmon-run", b"two").unwrap());
         drop(held);
         assert_eq!(std::fs::read(&run).unwrap(), b"two");
         let left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();

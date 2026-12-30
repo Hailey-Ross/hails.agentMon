@@ -175,15 +175,18 @@ fn main() {
     // AGENTMON_EMBED_RUN=1 the agentmon-run.exe of this profile (built first, `--bin agentmon-run`) is embedded;
     // otherwise nothing is.
     println!("cargo:rerun-if-env-changed=AGENTMON_EMBED_RUN");
-    let embedded = out.join("agentmon-run.exe");
-    if std::env::var("AGENTMON_EMBED_RUN").as_deref() == Ok("1") {
-        // OUT_DIR is <profile>\build\<package>-<hash>\out, or <profile>\build\<package>\<hash>\out in newer cargo.
-        let profile = out.ancestors().find(|p| p.file_name().is_some_and(|n| n == "build")).and_then(|p| p.parent()).expect("profile folder");
-        let run = profile.join("agentmon-run.exe");
-        println!("cargo:rerun-if-changed={}", run.display());
-        std::fs::copy(&run, &embedded).unwrap_or_else(|e| panic!("AGENTMON_EMBED_RUN=1 needs {} built first: {e}", run.display()));
-    } else {
-        std::fs::write(&embedded, b"").expect("write the empty gate tool");
+    // agentmon-mcp.exe (the agents' mailbox bridge) rides along the same way.
+    for tool in ["agentmon-run.exe", "agentmon-mcp.exe"] {
+        let embedded = out.join(tool);
+        if std::env::var("AGENTMON_EMBED_RUN").as_deref() == Ok("1") {
+            // OUT_DIR is <profile>\build\<package>-<hash>\out, or <profile>\build\<package>\<hash>\out in newer cargo.
+            let profile = out.ancestors().find(|p| p.file_name().is_some_and(|n| n == "build")).and_then(|p| p.parent()).expect("profile folder");
+            let built = profile.join(tool);
+            println!("cargo:rerun-if-changed={}", built.display());
+            std::fs::copy(&built, &embedded).unwrap_or_else(|e| panic!("AGENTMON_EMBED_RUN=1 needs {} built first: {e}", built.display()));
+        } else {
+            std::fs::write(&embedded, b"").expect("write the empty tool");
+        }
     }
 
     let ico_path = out.join("agentmon.ico");

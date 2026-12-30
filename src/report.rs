@@ -287,7 +287,7 @@ fn os() -> String {
 
 // ---------- the install's key ----------
 
-struct Key(BCRYPT_KEY_HANDLE);
+pub struct Key(BCRYPT_KEY_HANDLE);
 
 impl Drop for Key {
     fn drop(&mut self) {
@@ -306,7 +306,12 @@ fn key_file() -> PathBuf {
 
 /// The install's key, made (and saved DPAPI-encrypted) the first time it is needed.
 fn key() -> Result<(Key, [u8; 65]), String> {
-    if let Ok(sealed) = fs::read(key_file()) {
+    key_at(&key_file())
+}
+
+/// A key kept DPAPI-encrypted in `file`, made the first time. Returns it with its public point (0x04 || X || Y).
+pub fn key_at(file: &std::path::Path) -> Result<(Key, [u8; 65]), String> {
+    if let Ok(sealed) = fs::read(file) {
         let blob = dpapi(&sealed, false)?;
         return import(&blob);
     }
@@ -321,7 +326,7 @@ fn key() -> Result<(Key, [u8; 65]), String> {
     // SAFETY: a buffer of the ECC private blob's size for P-256 (header + X + Y + d).
     check(unsafe { BCryptExportKey(k.0, std::ptr::null_mut(), BCRYPT_ECCPRIVATE_BLOB, blob.as_mut_ptr(), blob.len() as u32, &mut n, 0) }, "saving the key")?;
     blob.truncate(n as usize);
-    fs::write(key_file(), dpapi(&blob, true)?).map_err(|e| format!("saving the key: {e}"))?;
+    fs::write(file, dpapi(&blob, true)?).map_err(|e| format!("saving the key: {e}"))?;
     let point = point_of(&blob)?;
     blob.fill(0);
     Ok((k, point))
@@ -366,7 +371,7 @@ fn dpapi(data: &[u8], seal: bool) -> Result<Vec<u8>, String> {
     Ok(v)
 }
 
-fn sha256(b: &[u8]) -> Result<[u8; 32], String> {
+pub fn sha256(b: &[u8]) -> Result<[u8; 32], String> {
     let mut out = [0u8; 32];
     // SAFETY: valid input and output buffers; the pseudo-handle needs no open / close.
     check(unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, std::ptr::null(), 0, b.as_ptr(), b.len() as u32, out.as_mut_ptr(), 32) }, "SHA-256")?;
@@ -374,7 +379,7 @@ fn sha256(b: &[u8]) -> Result<[u8; 32], String> {
 }
 
 /// ECDSA P-256 over SHA-256 of the exact bytes, as r || s (CNG's own form).
-fn sign(k: &Key, body: &[u8]) -> Result<[u8; 64], String> {
+pub fn sign(k: &Key, body: &[u8]) -> Result<[u8; 64], String> {
     let hash = sha256(body)?;
     let mut sig = [0u8; 64];
     let mut n = 0u32;
