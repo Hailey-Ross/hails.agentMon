@@ -1254,13 +1254,27 @@
       B3(c, b, cm, k, fine, time, s) { stamp(c, mR(mT(b, 19.4, 5.4), 0.16 * Math.sin(time * 1.6 + s.ph) + 0.06 * Math.sin(time * 3.7)), tool('petal', k, fine)); },
       B4(c, b, cm, k, fine, time, s) { stamp(c, mR(mT(b, 17, 4.6 + 1.4 * Math.sin(time * 2.4 + s.ph)), 0.75 + 0.3 * Math.sin(time * 2.4 + s.ph + 0.8)), tool('brush', k, fine)); },
     };
+    // The app has a picture of every bee (art/motes.webp: a row of 16 frames each); the web page has none and draws them.
+    const ROWS = ['A1', 'A2', 'A3', 'A4', 'A5', 'A6', 'B1', 'B2', 'B3', 'B4'], HELPER = { C1: 'A3', C2: 'A6', C3: 'A4', D1: 'B1', D2: 'B2', D3: 'B4' };
+    let sheet = null;
+    function motes() {
+      if (!app) return false;
+      if (!sheet) { sheet = new Image(); sheet.src = '/art/motes.webp'; }
+      return sheet.complete && sheet.naturalWidth > 0;
+    }
+    function mote(c, b, look, time, ph) {
+      const h = 31, w = h * 150 / 96, i = Math.floor((time + ph) * 12) % 16;
+      put(c, b); c.imageSmoothingQuality = 'high';
+      c.drawImage(sheet, i * 150, ROWS.indexOf(look) * 96, 150, 96, -w * 0.44, -h * 0.62, w, h);
+    }
     // A helper carries something in, hands it over and goes back for more, inside the cell.
     function helper(c, cm, s, i, time, fine, k0) {
       const key = s.helpers[i], P0 = 5.6 + ((s.seed >>> (4 + i * 6)) % 100) / 40, u = cycle(time, P0, s.ph * 0.37 + i * 0.47), bp = s.kind === 'build';
       const [x0, y0, x1, y1] = bp ? (i ? [4, -28, -14, -20] : [27, 9, 1, 7]) : i ? [-s.dir * 27, -13, -s.dir * 17, -22] : [-s.dir * 28, 7, -s.dir * 12, 8];
       const go = u < 0.42 ? wave(u / 0.42) : u < 0.52 ? 1 : u < 0.92 ? 1 - wave((u - 0.52) / 0.4) : 0, back = u >= 0.5 && u < 0.94;
       const x = x0 + (x1 - x0) * go, y = y0 + (y1 - y0) * go - 5 * Math.sin(Math.PI * go) + 1.2 * Math.sin(time * 2.9 + s.ph + i * 2);
-      const size = 0.66, b = mS(mT(cm, x, y), (x1 > x0 ? 1 : -1) * (back ? -1 : 1) * size, size), k = k0 * size;
+      const size = motes() ? 0.5 : 0.66, b = mS(mT(cm, x, y), (x1 > x0 ? 1 : -1) * (back ? -1 : 1) * size, size), k = k0 * size;
+      if (motes()) { const own = HELPER[key]; mote(c, b, own !== s.look ? own : s.kind === 'build' ? 'B3' : 'A1', time, s.ph + i * 0.7); return; }
       wings(c, b, k, s.t, time + i * 0.031 + 0.017, 1, false);
       stamp(c, b, bodySprite(key, k, fine, false, !back));
     }
@@ -1290,16 +1304,16 @@
       const lab = label(cell.name, H.mt > 0.5 ? 1.3 : 1);
       c.drawImage(lab.cv, -lab.w / 2, FLOOR + 13 - lab.base, lab.w, lab.h);
       // The bee: on its pile, over its shelf or beside its build, with a small calm sway.
-      const nap = s.look === 'A2', [wx, wy] = beeAt(t, time * 0.6, s.ph), size = bp ? 1.08 : s.pile ? 1.08 : 1.14;
-      const low = s.look === 'A4' ? 17 : nap ? 7.4 : 9.4;
-      const home = bp ? -9 : s.pile ? FLOOR - n * THICK - low * size : s.look === 'A4' ? -10 : s.look === 'A1' || s.look === 'A3' ? -9.4 : -7;
+      const pics = motes(), nap = s.look === 'A2', [wx, wy] = beeAt(t, time * 0.6, s.ph), size = pics ? 1 : bp ? 1.08 : s.pile ? 1.08 : 1.14;
+      const low = pics ? 9.5 : s.look === 'A4' ? 17 : nap ? 7.4 : 9.4;
+      const home = bp ? -9 : s.pile ? FLOOR - n * THICK - low * size : pics ? -8 : s.look === 'A4' ? -10 : s.look === 'A1' || s.look === 'A3' ? -9.4 : -7;
       s.top = s.top == null || still.matches ? home : s.top + (home - s.top) * 0.08;
       const x = (bp ? 17 : (s.look === 'A5' || s.look === 'A6' ? -8 : -4) * s.dir) + (nap ? 0 : wx * (bp ? 0.12 : 0.2)), y = Math.max(-21, s.top) + (nap ? 0.4 * Math.sin(time * 1.5 + s.ph) : wy * 0.2);
       if (s.subs > 1) helper(c, cm, s, 1, time, fine, k);
       const b = mR(mS(mT(cm, x, y), s.dir * size, size * (nap ? 1 + 0.02 * Math.sin(time * 1.5 + s.ph) : 1)), nap ? 0 : 0.035 * Math.sin(time * t.fy1 + s.ph)), bk = k * size;
-      wings(c, b, bk, t, time, 1, nap);
-      stamp(c, b, bodySprite(s.look, bk, fine, !nap && cycle(time, 3.7 + t.fx2, s.ph) < 0.035, false));
-      ACTS[s.look](c, b, cm, bk, fine, time, s, x, y);
+      if (pics) mote(c, b, s.look, time, s.ph);
+      else { wings(c, b, bk, t, time, 1, nap); stamp(c, b, bodySprite(s.look, bk, fine, !nap && cycle(time, 3.7 + t.fx2, s.ph) < 0.035, false)); }
+      if (!pics || nap) ACTS[s.look](c, b, cm, bk, fine, time, s, x, y);
       if (s.subs) helper(c, cm, s, 0, time, fine, k);
     };
   })();
@@ -1731,12 +1745,24 @@
   // Which queue a narrow window shows; a wide one shows both side by side.
   let lane = 'claude';
   // The jobs agents gave Codex. Nothing when the data comes from an older widget.
+  // What Mote does beside Codex's queue: the newest job's work (each for 20 s at least), a hop when a job ends well,
+  // and with nothing to do it sits, then sleeps after 10 minutes.
+  const moteNow = { clip: '', since: 0 };
+  function moteClip(jobs, recent) {
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) return 'mote';
+    const now = Date.now(), last = recent[0];
+    if (last && last.ok && now - last.at < 2500) { moteNow.clip = ''; return 'mote-eureka'; }
+    if (!jobs.length) { moteNow.clip = ''; return last && now - last.at < 600000 ? 'mote-sit' : 'mote-sleep'; }
+    const doing = jobs.reduce((a, b) => (b.started > a.started ? b : a)).doing || '';
+    const clip = doing.startsWith('reading') ? 'mote-read' : doing.startsWith('searching') ? 'mote-search' : 'mote-write';
+    if (clip !== moteNow.clip && now - moteNow.since > 20000 || !moteNow.clip) { moteNow.clip = clip; moteNow.since = now; }
+    return moteNow.clip;
+  }
   function codexQueue(st) {
     const c = st.codex;
     if (!c) return '';
     const jobs = c.jobs || [], waiting = c.waiting || [], recent = c.recent || [], todo = c.todo || [];
-    // Mote flutters while a job runs and sits still otherwise (the web copy has no pictures).
-    const mote = app ? `<img class="mote" src="/art/mote${jobs.length && !matchMedia('(prefers-reduced-motion: reduce)').matches ? '-flutter' : ''}.webp" alt="">` : '';
+    const mote = app ? `<img class="mote" src="/art/${moteClip(jobs, recent)}.webp" alt="">` : ''; // the web copy has no pictures
     const since = (t) => fmt((Date.now() - t) / 1000);
     const row = (key, tone, x, when, tags) => `<div class="row ${tone}" data-key="${esc(key)}">${av(x.project || '?', 'sm')}<div class="row-main">
         <div class="row-top"><b>${esc(x.session || x.project || 'An agent')}</b><span class="when">${esc(when)}</span></div>

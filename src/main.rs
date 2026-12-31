@@ -59,9 +59,15 @@ const FONTS: [(&str, &[u8]); 3] = [
     ("/fonts/jetbrains-mono-latin.woff2", include_bytes!("../fonts/jetbrains-mono-latin.woff2")),
 ];
 
-const IMAGES: [(&str, &[u8]); 2] = [
+const IMAGES: [(&str, &[u8]); 8] = [
     ("/art/mote.webp", include_bytes!("../art/mote.webp")),
-    ("/art/mote-flutter.webp", include_bytes!("../art/mote-flutter.webp")),
+    ("/art/mote-read.webp", include_bytes!("../art/mote-read.webp")),
+    ("/art/mote-write.webp", include_bytes!("../art/mote-write.webp")),
+    ("/art/mote-search.webp", include_bytes!("../art/mote-search.webp")),
+    ("/art/mote-sit.webp", include_bytes!("../art/mote-sit.webp")),
+    ("/art/mote-sleep.webp", include_bytes!("../art/mote-sleep.webp")),
+    ("/art/mote-eureka.webp", include_bytes!("../art/mote-eureka.webp")),
+    ("/art/motes.webp", include_bytes!("../art/motes.webp")),
 ];
 
 const REFRESH_EVERY: Duration = Duration::from_secs(60);
