@@ -73,7 +73,10 @@ agentmon-run --session tests -- cargo test -p skate-game # so does this; no one 
 agentmon-run release --session tests                     # give it back (or it ends after 45 min / when the session closes)
 
 agentmon-run batch -- "cargo test -p a" "cargo test -p b"   # one slot, commands back to back (--keep-going)
-agentmon-run --exclusive -- my-perf-test.exe               # takes every slot: waits for a clear machine, keeps it clear
+agentmon-run --exclusive -- my-perf-test.exe               # stops everything: waits for a clear machine, keeps it clear
+agentmon-run --game-test -- mygame.exe --quick-check       # a quick game launch: one compile or unit test may run beside it
+agentmon-run exclusive-now --session me                    # that game test compiles shaders after all: stop everything
+agentmon-run --takes 5m -- new-script.cmd                  # how long you expect it to take, until there are past runs
 agentmon-run --lock device -- flash-and-test.cmd             # never alongside another job that locks `device`
 agentmon-run --after-game -- cargo build --release         # not while you play; first in line once the game ends
 agentmon-run status                                        # the queue, with estimated start and end times
@@ -84,11 +87,36 @@ agentmon-run checkin --session me                          # check in: shows on 
 
 **Sharing the machine.** When two jobs run at once (two slots, `"maxSlots": 2`), both drop to Low priority, along with
 everything they start, so neither slows the PC down; when one ends, the other gets its own priority back. A second job
-starts whenever a slot is free and memory allows, whatever the CPU load. `--exclusive` takes every slot: it waits until
-nothing else runs, and nothing starts beside it. While it waits for the running jobs to finish, a job behind it may use a free
-slot only if its usual run time (from past runs) ends before theirs, with a quarter to spare, so the exclusive run does
-not start later. Use it only for a test that needs a quiet machine (timing,
-benchmarks) or one that launches a game, never just to be safe.
+starts whenever a slot is free and memory allows, whatever the CPU load.
+
+`"shortSlots": 1` (with two or more slots) adds a place only for jobs known to take 3 minutes or less. When every slot
+is taken, such a job goes past longer ones that wait for a slot. Longer jobs never get more than `maxSlots` places.
+
+**Exclusive runs and game tests.** There are two kinds of tests that need the machine. `--exclusive` stops everything: it
+waits until nothing else runs, and nothing starts beside it. Use it only for compiling shaders and for measurements
+(timing, benchmarks), never just to be safe. So that it does not leave slots empty, each exclusive run first lets up to
+two short jobs queued behind it start (usually 3 minutes or less, from past runs; never one that shares a lock with it),
+past any longer ones, then takes the machine once they are done. Longer jobs, and ones never run before, stay behind it. Jobs
+whose usual run time (from past runs) ends before the running ones, with a quarter to spare, also go first and do not count.
+
+`--game-test` is for a quick launch of a game whose shaders are already made (one command or a batch). At most one other
+job runs beside it, before or after it starts: a plain compile or unit test (`cargo build` / `check` / `clippy` / `test`,
+`go build` / `vet` / `test`, Gradle assemble, compile and unit test tasks, `tsc`, `msbuild`, `cmake --build`, `ninja`),
+or a job whose agent added `--beside-game` because it opens no window or browser and uses no GPU or sound. Scripts, a
+project's own build tools, batches without that flag, holds and builds started outside the gate do not go beside a game.
+The shortest waiting job goes first, then those of unknown length in line order. The two
+need 16 GB free on top of `minFreeGb`: when the test starts beside a job, and when a job starts beside it in its first 2
+minutes, while the game may still be loading. A test on its own needs no more than any job. While it
+waits, short jobs go ahead of it like they do for an exclusive run. With one slot (`"maxSlots": 1`) nothing runs beside
+it. If the game starts compiling shaders after all, `agentmon-run exclusive-now` (from inside the test, or with its
+`--session` name) makes it count as exclusive until it ends; a job already beside it stays.
+
+Beside either kind only the other jobs drop to Low priority; the test keeps its own. A game that a gate job started does
+not turn on game mode (below), also when a launcher started it and closed; a game you start does, and then every job
+drops, the test too.
+
+`--takes 5m` (or `90s`, at most 4 hours) says how long a command should take. It counts only until the command has past
+runs, and a job that took more than twice as long (and over a minute more) says so in its output and the gate log.
 
 A hold belongs to the Claude Code session that took it (or the terminal, outside Claude Code) and to its
 `--session` name: only commands from that session with the same name run inside it, so two agents of one session
@@ -103,6 +131,9 @@ device, a port, a test database); `--lock none` drops the automatic one for a jo
 Builds started any other way still count. While the widget runs, a build tool started outside the gate while the
 machine is full (cargo, rustc, MSBuild, CMake, Ninja, cl, link) is paused until a slot frees up, and resumed after 20
 minutes at most, when the widget closes, or on its next start. Games are never paused.
+
+Quick cargo commands (`cargo metadata`, `cargo update`, `cargo tree`) need no slot and are never paused: a cargo counts
+as a build only once it compiles, or a program it started has run for 2 seconds.
 
 **Game mode.** While you play a game, every job the gate let run (and every build started outside it that is still
 running) drops to Low priority, along with everything it starts, so the game keeps the machine. When the game
@@ -127,10 +158,14 @@ and exits with code **4**, so the agent knows not to just start it again. Only y
 marks the entry as canceled by you, and an entry that disappears any other way is put back in its place, so an
 agent never gets exit 4 by mistake.
 
+You can also change the order of the line: **Next**, **↑** and **↓** on a waiting entry move it to the front, up or
+down. It keeps that place until it starts, and new entries join at the end. Only you can do this; agents have no
+command for it.
+
 **Estimates.** The gate remembers how long each command took the last five times it succeeded. `status` shows when each
-entry should start and end, and a waiting entry prints its estimated start, from those runs; a command it has never
-seen has no estimate (and neither does anything waiting behind it). When an exclusive run is next in line, every waiting
-entry says so, so agents know nothing else starts until it is done. The gate log marks exclusive starts. A running
+entry should start and end, and a waiting entry prints its estimated start, from those runs; for a command it has never
+seen, `--takes` counts, or else the longest recent run of the same script or the same build tool in that repo. Without any of these there is no estimate (and neither does anything waiting behind it). When an exclusive run or a game test is next in line, every waiting
+entry says so, so agents know only a few short jobs start until it is done. The gate log marks exclusive and game test starts. A running
 job with no past runs counts as ending in 15 minutes once it has run 15, so it cannot hold short jobs up for good.
 
 **Stalled jobs.** While a job runs, `agentmon-run` adds up the CPU its processes use (leaving out gate commands waiting inside it). When they use almost none for 10

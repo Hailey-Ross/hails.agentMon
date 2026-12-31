@@ -13,7 +13,7 @@ fn dir() -> PathBuf {
 }
 
 /// Local date as yyyy-mm-dd and the day number since 1970 (local), for file names and pruning.
-fn local_day(ms: u64) -> (String, i64) {
+pub fn local_day(ms: u64) -> (String, i64) {
     use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
     use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
     let ft_val = ms * 10_000 + 116_444_736_000_000_000;
@@ -41,7 +41,8 @@ fn state(s: &Value, queued: &[&str]) -> &'static str {
     }
 }
 
-/// One minute's line from a live snapshot (`{"t", "data": {sessions, gate, ...}}`). Only folder names, no paths.
+/// The line for the minute now, from the latest live snapshot (`{"t", "data": {sessions, gate, ...}}`, whose own time is
+/// when it last changed). Only folder names, no paths.
 pub fn line(snapshot: &Value) -> Value {
     let d = &snapshot["data"];
     let queued: Vec<&str> = d["gate"]["waiting"].as_array().into_iter().flatten().filter_map(|w| w["sid"].as_str()).collect();
@@ -55,16 +56,15 @@ pub fn line(snapshot: &Value) -> Value {
         })
         .collect();
     let g = &d["gate"];
-    json!({ "t": snapshot["t"], "s": sessions, "q": [g["jobs"].as_array().map_or(0, Vec::len), g["waiting"].as_array().map_or(0, Vec::len)] })
+    json!({ "t": crate::gate::now_ms(), "s": sessions, "q": [g["jobs"].as_array().map_or(0, Vec::len), g["waiting"].as_array().map_or(0, Vec::len)] })
 }
 
 pub fn record(snapshot: &Value) {
-    let Some(t) = snapshot["t"].as_u64() else { return };
-    let (name, today) = local_day(t);
+    let (name, today) = local_day(crate::gate::now_ms());
     let dir = dir();
     let _ = fs::create_dir_all(&dir);
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(dir.join(format!("{name}.jsonl"))) {
-        let _ = writeln!(f, "{}", line(snapshot));
+        let _ = f.write_all(format!("{}\n", line(snapshot)).as_bytes());
     }
     // Drop days past the 30 kept.
     if let Ok(rd) = fs::read_dir(&dir) {
@@ -79,7 +79,7 @@ pub fn record(snapshot: &Value) {
     }
 }
 
-fn parse_day(s: &str) -> Option<i64> {
+pub fn parse_day(s: &str) -> Option<i64> {
     let mut it = s.split('-').map(|p| p.parse::<i64>().ok());
     let (y, m, d) = (it.next()??, it.next()??, it.next()??);
     let y2 = if m <= 2 { y - 1 } else { y };

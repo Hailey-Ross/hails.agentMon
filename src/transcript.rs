@@ -31,6 +31,26 @@ fn clip(s: &str) -> String {
     format!("{} ...", &s[..end])
 }
 
+/// What the user typed, without the blocks Claude Code puts before it (`<system-reminder>` and the like: every such tag
+/// has a dash). Text that starts with other markup stays.
+fn typed(s: &str) -> &str {
+    let mut s = s.trim();
+    while let Some(rest) = s.strip_prefix('<').filter(|r| r.starts_with(|c: char| c.is_ascii_alphabetic())) {
+        let tag = &rest[..rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '-').unwrap_or(rest.len())];
+        if !tag.contains('-') {
+            break;
+        }
+        let Some(open) = rest.find('>') else { return "" };
+        let close = format!("</{tag}>");
+        s = match rest.find(&close) {
+            _ if rest[..open].ends_with('/') => rest[open + 1..].trim_start(),
+            Some(i) => rest[i + close.len()..].trim_start(),
+            None => return "",
+        };
+    }
+    s
+}
+
 /// One transcript line as zero or more turns: `{"t", "who": "you"|"claude"|"tool", "text"}`.
 fn turns(v: &Value, out: &mut Vec<Value>) {
     let t = &v["timestamp"];
@@ -38,11 +58,11 @@ fn turns(v: &Value, out: &mut Vec<Value>) {
         return;
     }
     match (v["type"].as_str(), &v["message"]["content"]) {
-        (Some("user"), Value::String(s)) if !s.trim_start().starts_with('<') => out.push(json!({ "t": t, "who": "you", "text": clip(s) })),
+        (Some("user"), Value::String(s)) if !typed(s).is_empty() => out.push(json!({ "t": t, "who": "you", "text": clip(typed(s)) })),
         (Some("user"), Value::Array(parts)) => {
             for p in parts {
                 if p["type"] == "text" {
-                    if let Some(s) = p["text"].as_str().filter(|s| !s.trim_start().starts_with('<')) {
+                    if let Some(s) = p["text"].as_str().map(typed).filter(|s| !s.is_empty()) {
                         out.push(json!({ "t": t, "who": "you", "text": clip(s) }));
                     }
                 }
@@ -72,8 +92,10 @@ fn turns(v: &Value, out: &mut Vec<Value>) {
 pub fn read(id: &str) -> String {
     let Some(path) = find(id) else { return json!({ "id": id, "error": "transcript not found" }).to_string() };
     let mut buf = Vec::new();
+    let mut tail = false;
     if let Ok(mut f) = fs::File::open(&path) {
         let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        tail = len > TAIL_BYTES;
         let _ = f.seek(SeekFrom::Start(len.saturating_sub(TAIL_BYTES)));
         let _ = f.read_to_end(&mut buf);
     }
@@ -86,12 +108,20 @@ pub fn read(id: &str) -> String {
         }
     }
     let skip = items.len().saturating_sub(MAX_ITEMS);
-    json!({ "id": id, "cut": skip > 0, "items": &items[skip..] }).to_string()
+    json!({ "id": id, "cut": tail || skip > 0, "items": &items[skip..] }).to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_what_was_typed_is_shown() {
+        assert_eq!(typed("<system-reminder>\nx\n</system-reminder>\ngo on"), "go on");
+        assert_eq!(typed("<some-note/>\n<task-notification a=\"1\">x</task-notification>"), "");
+        assert_eq!(typed("<div>why is this red?</div>"), "<div>why is this red?</div>");
+        assert_eq!(typed("< 5 items"), "< 5 items");
+    }
 
     #[test]
     fn turns_keep_words_and_tool_names_only() {

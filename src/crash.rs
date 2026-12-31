@@ -53,7 +53,7 @@ fn write(summary: &str, log: &str) {
         return;
     }
     let name = format!("{}-{}.json", gate::now_ms(), std::process::id());
-    let _ = fs::write(d.join(name), serde_json::json!({ "summary": summary, "log": log }).to_string());
+    gate::save_whole(&d.join(name), serde_json::json!({ "summary": summary, "log": log }).to_string());
     let mut all = pending();
     while all.len() > KEEP {
         let _ = fs::remove_file(all.remove(0));

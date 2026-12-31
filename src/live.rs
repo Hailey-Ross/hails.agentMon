@@ -83,6 +83,12 @@ pub fn cmdline(pid: u32) -> Option<String> {
     }
 }
 
+/// The file search server a session keeps running ("rg --ant-search-server", often started long after the session).
+/// It is not work: counted as a task, it would keep an idle session "working".
+fn is_search_helper(cmd: Option<&str>) -> bool {
+    cmd.is_some_and(|c| c.split_whitespace().any(|w| w == "--ant-search-server"))
+}
+
 /// "cargo build --release -j 4 -p skate-game" -> "cargo build skate-game": the program and its first two words
 /// that are not options or numbers.
 pub fn task_label(exe: &str, cmd: Option<&str>) -> String {
@@ -363,12 +369,15 @@ impl Watcher {
         }
     }
 
-    /// A queue action from the page: "cancel:<ticket id>" or "stop:<pid>" (a build outside the gate).
+    /// A queue action from the page: "cancel:<ticket id>", "move:<ticket id>:<ticket id to go ahead of, or empty for
+    /// the end of the line>" or "stop:<pid>" (a build outside the gate).
     /// Returns what happened, for the page to show.
     pub fn act(&mut self, msg: &str) -> String {
         let procs = processes();
         let r = if let Some(id) = msg.strip_prefix("cancel:") {
             crate::gate::cancel(id, &procs)
+        } else if let Some((id, before)) = msg.strip_prefix("move:").and_then(|m| m.split_once(':')) {
+            crate::gate::move_before(id, Some(before).filter(|b| !b.is_empty()), &procs, "widget")
         } else if let Some(pid) = msg.strip_prefix("stop:").and_then(|p| p.parse().ok()) {
             self.keeper.stop_outsider(pid, &procs)
         } else {
@@ -417,6 +426,10 @@ impl Watcher {
             }
             let start = s["startedAt"].as_u64().unwrap_or(0);
             let mut t = tasks(pid, start, &kids, &mut self.starts);
+            t.retain(|task| {
+                let tp = task["pid"].as_u64().unwrap_or(0) as u32;
+                !is_search_helper(self.cmds.entry(tp).or_insert_with(|| cmdline(tp)).as_deref())
+            });
             // Is each task doing anything? CPU of its whole subtree; "cpuAt" = when it last went up.
             for task in t.iter_mut() {
                 let tp = task["pid"].as_u64().unwrap_or(0) as u32;
@@ -548,7 +561,8 @@ impl Watcher {
                 }
             }
         }
-        let snapshot = json!({ "sessions": out, "kitten": self.kitten, "gate": gate, "agents": agents, "jobs": self.jobs });
+        let snapshot = json!({ "sessions": out, "kitten": self.kitten, "gate": gate, "agents": agents, "jobs": self.jobs,
+            "codex": crate::codex_queue::snapshot(&crate::gate::dir(), now) });
         let text = snapshot.to_string();
         if text == self.last_sent {
             return None;
@@ -561,6 +575,15 @@ impl Watcher {
 #[cfg(test)]
 mod tests {
     use super::task_label;
+
+    #[test]
+    fn the_search_helper_is_not_work() {
+        use super::is_search_helper;
+        assert!(is_search_helper(Some("rg --ant-search-server")));
+        assert!(!is_search_helper(Some("rg --files src")));
+        assert!(!is_search_helper(Some("\"C:\\bin\\claude.exe\" -p hello")));
+        assert!(!is_search_helper(None));
+    }
 
     #[test]
     fn script_hosts_are_named_by_their_script() {

@@ -36,7 +36,7 @@ pub fn settings() -> Value {
 }
 
 fn save_settings(s: &Value) {
-    let _ = fs::write(gate::reports_file(), s.to_string());
+    gate::save_whole(&gate::reports_file(), s.to_string());
 }
 
 pub fn always_send() -> bool {

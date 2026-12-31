@@ -9,6 +9,8 @@
 //! Both are pushed straight into the page (no files, no polling).
 #![windows_subsystem = "windows"]
 
+#[allow(dead_code)] // shared with the bridge, which writes the entries
+mod codex_queue;
 mod crash;
 mod dashboard;
 mod focus;
@@ -18,10 +20,12 @@ mod history;
 mod live;
 #[allow(dead_code)] // shared with the bridge, which uses the rest
 mod mail;
+mod queue_stats;
 mod report;
 mod scan;
 mod transcript;
 mod update;
+mod web_moves;
 
 use std::borrow::Cow;
 use std::fs;
@@ -427,7 +431,7 @@ fn main() {
                     let _ = wake_tx.send(());
                     None
                 }
-                m if m.starts_with("cancel:") || m.starts_with("stop:") => {
+                m if ["cancel:", "move:", "stop:"].iter().any(|a| m.starts_with(*a)) => {
                     let _ = action_tx.send(m.to_string());
                     None
                 }

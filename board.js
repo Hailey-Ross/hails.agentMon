@@ -34,7 +34,7 @@
   }
   const av = (name, size) => `<span class="av ${size || ''}" style="--h:${hue(name)}" aria-hidden="true">${esc(initials(name))}</span>`;
   const tag = (cls, text) => `<span class="tag ${cls}"><i></i>${esc(text)}</span>`;
-  const sessName = (s) => s.name || s.title || s.aiTitle || s.id.slice(0, 8);
+  const sessName = (s) => s.name || s.title || s.aiTitle || String(s.id || 'session').slice(0, 8);
   const projHref = (p) => '#projects/' + encodeURIComponent(p.name);
   function tokens(s) { return String(s || '').toLowerCase().split(/[\s._\-\/\\]+/).filter((t) => t.length >= 3); }
 
@@ -92,6 +92,7 @@
     if (s.status === 'idle') return { key: 'ready', tone: 'ready', label: 'ready for you' };
     return { key: 'ready', tone: 'ready', label: s.status || 'open' };
   }
+  const jobsAsking = (st) => st.needs.filter((n) => String(n.key).startsWith('job'));
   function kittenTone(mood, text) {
     // "Question: ..." = an agent waiting on your answer.
     if (/question|ask/i.test(mood || '') || /^Question\b/i.test(text || '')) return 'question';
@@ -125,7 +126,7 @@
       const labels = new Map(((s && s.tasks) || []).map((x) => [x.pid, x.label]));
       const tasks = (ls.tasks || []).map((x) => ({ pid: x.pid, label: x.label || labels.get(x.pid) || x.exe, started: x.started ? new Date(x.started).toISOString() : null, cpuAt: x.cpuAt || null }));
       if (!s) {
-        s = { id: ls.id, name: '', title: '', aiTitle: '', where: '', lastWrite: new Date(t).toISOString(), lastPrompt: '', lastSaid: '' };
+        s = { id: ls.id, name: '', title: '', aiTitle: '', where: '', lastWrite: new Date(ls.since || t).toISOString(), lastPrompt: '', lastSaid: '' };
         p.sessions.unshift(s);
       }
       Object.assign(s, { running: true, status: ls.status || '', name: ls.name || s.name, pid: ls.pid, tasks, since: ls.since || null, activity: ls.activity || null, subagents: ls.subagents || [] });
@@ -138,6 +139,7 @@
       }));
     }
     d.gate = L.gate || null;
+    d.codex = L.codex || null;
     d.agents = L.agents || [];
     d.jobs = L.jobs || [];
     return d;
@@ -154,7 +156,7 @@
       const leaves = (p.git ? p.git.worktrees : []).map((w) => w.leaf.toLowerCase());
       if (kt.some((t) => leaves.includes(t))) return p;
       const pt = tokens(p.name).filter((t) => t !== 'hails');
-      if (kt.some((k2) => k2.length >= 4 && pt.some((t) => t.startsWith(k2)))) return p;
+      if (kt.some((k2) => k2.length >= 4 && !GENERIC.has(k2) && pt.some((t) => t.startsWith(k2)))) return p;
     }
     return null;
   }
@@ -195,7 +197,7 @@
       p._dirty = p.git ? p.git.changed + p.git.worktrees.reduce((a, w) => a + w.changed, 0) : 0;
     }
     projects.sort((a, b) => b._asks - a._asks || b._busy - a._busy || b._open - a._open || ms(a.lastActive) - ms(b.lastActive));
-    return { projects, sessions, running, busy: by('busy'), ready: by('ready'), asks: by('asks'), kitten, needs, gate, agents: d.agents || [], jobs: d.jobs || [] };
+    return { projects, sessions, running, busy: by('busy'), ready: by('ready'), asks: by('asks'), kitten, needs, gate, codex: d.codex || null, agents: d.agents || [], jobs: d.jobs || [] };
   }
   const kittenFor = (st, p) => st.kitten.filter((k) => k.proj === p);
   // The kitten line of one session: the line whose name shares a word with the session's name or worktree
@@ -378,16 +380,21 @@
   const HW = 1400, HH = 230, R = 46, CX = 1270, CY = 100;
   const hexXY = (q, r) => [CX + R * 1.5 * q, CY + R * Math.sqrt(3) * (r + q / 2)];
   const hexPath = (x, y, rr) => { let d = ''; for (let i = 0; i < 6; i++) { const a = Math.PI / 3 * i; d += (i ? 'L' : 'M') + (x + rr * Math.cos(a)).toFixed(1) + ' ' + (y + rr * Math.sin(a)).toFixed(1); } return d + 'Z'; };
-  const SLOTS = [];
-  for (let q = -9; q <= 2; q++) for (let r = -5; r <= 5; r++) {
-    const [x, y] = hexXY(q, r);
-    if (x >= 820 && x <= 1340 && y >= 50 && y <= 190) SLOTS.push(q + ',' + r);
-  }
+  // The places cells can take; a hive zoomed out to fit Codex cells (fitHive) has more rows below.
+  const slotsAt = (zoom) => {
+    const out = [];
+    for (let q = -9; q <= 2; q++) for (let r = -5; r <= 8; r++) {
+      const [x, y] = hexXY(q, r);
+      if (x >= 820 && x <= 1340 && y >= 50 && y <= 190 + HH / zoom - HH) out.push(q + ',' + r);
+    }
+    return out;
+  };
+  let SLOTS = slotsAt(1);
   const slotXY = (k) => { const [q, r] = k.split(',').map(Number); return hexXY(q, r); };
   // Cells only go where they are seen and clear of the greeting: the right part of what the banner shows
   // (layoutHive moves this line when the widget is resized).
   let slotMinX = 820;
-  const inView = (k) => slotXY(k)[0] >= slotMinX;
+  const inView = (k) => slotXY(k)[0] >= slotMinX && SLOTS.includes(k);
   const DIRS = [[1, 0], [1, -1], [0, -1], [-1, 0], [-1, 1], [0, 1]];
   const HIVE_KEY = 'am-hive-v1';
   let hive;
@@ -413,7 +420,9 @@
     return null;
   }
   function syncHive(st) {
-    const now = Date.now();
+    const now = Date.now(), jobs = codexJobs(st);
+    map.need = jobs.length ? st.running.length + jobs.length : 0;
+    fitHive();
     let changed = false;
     // Out of view after a resize: finished cells there are cleared; a live session's cell moves into view.
     for (const [k, c] of Object.entries(hive.cells)) {
@@ -456,6 +465,7 @@
       changed = true;
     }
     if (changed) try { localStorage.setItem(HIVE_KEY, JSON.stringify(hive)); } catch (e) { /* private mode */ }
+    syncCodex(jobs);
   }
   // How full a session's cell is: its progress on the current work, from the best signal there is. Never full
   // (at most 85%), so the cell is always still being filled; an idle session keeps its last level (at least 60%).
@@ -495,7 +505,7 @@
   // is calm, none while hidden or covered); the comb and the finished cells are drawn
   // once to an offscreen image and reused. Everything moves from its own traits and a mix of waves, so no two
   // cells or bees move in step and nothing visibly repeats.
-  const map = { s: 1, ox: 0, oy: 0, w: 0, h: 0, dpr: 1 };
+  const map = { s: 1, ox: 0, oy: 0, w: 0, h: 0, dpr: 1, full: 1, zoom: 1, zoomTo: 1, need: 0 };
   let relayoutTimer = 0;
   const perf = { frames: 0, draw: 0, renders: 0, render: 0 };
   const H = { cells: [], capped: [], hover: null, pressed: null, flights: [], bgKey: '', bg: null, colors: null, levels: new Map(), hoverT: new Map(), frozen: new Map(), grads: new Map() };
@@ -503,7 +513,7 @@
   let observedHero = null;
   function cssColors() {
     const cs = getComputedStyle(document.documentElement), g = (n) => cs.getPropertyValue(n).trim();
-    return { cell: g('--cell'), line: g('--cell-line'), honey: g('--honey'), ready: g('--ready'), bad: g('--bad') };
+    return { cell: g('--cell'), line: g('--cell-line'), honey: g('--honey'), ready: g('--ready'), bad: g('--bad'), day: document.documentElement.dataset.theme === 'light' };
   }
   function layoutHive() {
     const hero = $('hero'), cv = $('hivecv');
@@ -517,29 +527,46 @@
     const strip = hero.querySelector('.hello.strip');
     map.rowTop = strip ? strip.offsetTop + strip.offsetHeight + 4 : 0;
     map.miniH = parseFloat(cs.getPropertyValue('--mini-h')) || 112;
-    const sFull = Math.max(w / HW, h / HH);
-    map.s = sFull;
-    map.ox = w - HW * map.s;
-    map.oy = (h - HH * map.s) / 2;
+    map.full = Math.max(w / HW, h / HH);
     const pw = Math.round(w * map.dpr), ph = Math.round(h * map.dpr);
     if (cv.width !== pw || cv.height !== ph) { cv.width = pw; cv.height = ph; H.bg = null; }
-    // Cells stay in the right half of what is shown (the greeting has the left), whole cells only.
-    const min = Math.max(820, HW - (w / sFull) * 0.5 + R * 0.4);
-    if (Math.abs(min - slotMinX) > 1) {
-      slotMinX = min;
+    const moved = fitHive();
+    if (!H.bg) map.zoom = map.zoomTo;
+    placeHive();
+    if (moved) {
       clearTimeout(relayoutTimer);
       relayoutTimer = setTimeout(() => render(false), 0);
     }
     wakeHive();
   }
+  // Where the hive sits on the canvas at its current zoom (1 unless Codex cells need more room).
+  function placeHive() {
+    map.s = map.full * map.zoom;
+    map.ox = map.w - HW * map.s;
+    map.oy = (map.h - HH * map.full) / 2;
+  }
+  // Which places are in view. Only with Codex jobs running does the hive zoom out, and only until every cell fits.
+  function fitHive() {
+    if (!map.w) return false;
+    let min = slotMinX, slots = SLOTS, zoom = 1;
+    for (const z of map.need ? [1, 0.88, 0.78, 0.7, 0.62] : [1]) {
+      zoom = z; slots = slotsAt(z);
+      // Cells stay in the right half of what is shown (the greeting has the left), whole cells only.
+      min = Math.max(820, HW - (map.w / (map.full * z)) * (z < 1 ? 0.45 : 0.5) + R * 0.4);
+      if (slots.filter((k) => slotXY(k)[0] >= min).length >= map.need) break;
+    }
+    const moved = Math.abs(min - slotMinX) > 1 || zoom !== map.zoomTo;
+    if (moved) { slotMinX = min; SLOTS = slots; map.zoomTo = zoom; }
+    return moved;
+  }
   // The hive's model for the canvas (called while the page renders); returns the canvas element.
   function hiveLayers(st) {
     const byId = new Map(st.running.map((s) => [s.id, s]));
-    const cells = [], capped = [];
+    const cells = [], capped = [], codex = [...nerds.values()].filter((n) => n.k), over = new Set(codex.map((n) => n.k));
     for (const [k, c] of Object.entries(hive.cells)) {
       const [x, y] = slotXY(k);
       const s = c.sid ? byId.get(c.sid) : null;
-      if (!s) { capped.push({ k, x, y }); continue; }
+      if (!s) { if (!over.has(k)) capped.push({ k, x, y }); continue; }
       const fill = fillLevel(st, s);
       const nm = sessName(s);
       cells.push({
@@ -549,7 +576,7 @@
         subs: (s.subagents || []).slice(0, 3).map((a) => traits(a.id)), landing: arrive.get(s.id) || 0,
       });
     }
-    H.cells = cells;
+    H.cells = cells.concat(codex);
     const key = capped.map((c) => c.k).join('|');
     if (key !== H.bgKey) { H.bgKey = key; H.capped = capped; H.bg = null; }
     wakeHive();
@@ -585,9 +612,9 @@
     const c = off.getContext('2d'), col = H.colors;
     c.setTransform(map.dpr * map.s, 0, 0, map.dpr * map.s, map.dpr * map.ox, map.dpr * map.oy);
     c.lineWidth = 1.5;
-    for (let q = -11; q <= 3; q++) for (let r = -6; r <= 6; r++) {
+    for (let q = -11; q <= 3; q++) for (let r = -6; r <= (map.zoom < 1 ? 9 : 6); r++) {
       const [x, y] = hexXY(q, r);
-      if (y < -R || y > HH + R || x < 560) continue;
+      if (y < -R || y > HH / map.zoom + R || x < 560) continue;
       c.globalAlpha = Math.max(0.12, 1 - Math.hypot(x - 1150, (y - CY) * 1.6) / 620);
       hexCtx(c, x, y, R - 3);
       c.fillStyle = col.cell; c.fill();
@@ -837,6 +864,446 @@
       drawBee(c, m, f.t, x, y + 2 * Math.sin(time * 7 + f.t0), time, 1, dir, false);
     }
   }
+  // ---------- Codex cells: nerdy bees ----------
+  // Every running Codex job has a cell of its own: research fills with books, a build with the thing being built, and a
+  // scholar or builder bee works in it. The cells live beside `hive` (never in it), so counts and saved cells stay the
+  // Claude sessions' own; a finished honey cell under one is only covered and shows again when the job ends.
+  const nerds = new Map();          // job id -> its cell (the same object for the job's whole life)
+  const LOOKS_KEY = 'am-codex-v1';
+  const RESEARCH = ['A1', 'A2', 'A3', 'A4', 'A5', 'A6'], BUILD = ['B1', 'B2', 'B3', 'B4'];
+  const HELPS = { A1: 0, A3: 1, A5: 2, B1: 0, B2: 1, B4: 2 };
+  let looks;
+  try { looks = JSON.parse(localStorage.getItem(LOOKS_KEY)); } catch (e) { looks = null; }
+  if (!looks || typeof looks !== 'object') looks = {};
+  function codexJobs(st) {
+    return ((st.codex && st.codex.jobs) || []).filter((j) => !j.state || j.state === 'running')
+      .map((j) => ({ id: `cx${j.pid}-${j.created}`, kind: j.kind === 'build' ? 'build' : 'research', job: j }));
+  }
+  function codexSlot() {
+    const taken = new Set([...nerds.values()].map((n) => n.k));
+    const near = (a, b) => { const [ax, ay] = slotXY(a), [bx, by] = slotXY(b); return Math.hypot(ax - CX, ay - CY) - Math.hypot(bx - CX, by - CY); };
+    const free = SLOTS.filter((k) => inView(k) && !taken.has(k) && !hive.cells[k]).sort(near);
+    if (free.length) return free[0];
+    const old = Object.entries(hive.cells).filter(([k, c]) => !c.sid && inView(k) && !taken.has(k)).sort((a, b) => a[1].at - b[1].at);
+    return old.length ? old[0][0] : null;
+  }
+  function syncCodex(jobs) {
+    const ids = new Set(jobs.map((j) => j.id));
+    let changed = false;
+    for (const id of nerds.keys()) if (!ids.has(id)) nerds.delete(id);
+    for (const id of Object.keys(looks)) if (!ids.has(id)) { delete looks[id]; changed = true; }
+    for (const { id, kind, job } of jobs) {
+      const pool = kind === 'build' ? BUILD : RESEARCH, seed = seedOf(id);
+      if (!pool.includes(looks[id])) {
+        const used = new Set(Object.values(looks));
+        const order = pool.map((_, i) => pool[(seed + i) % pool.length]);
+        looks[id] = order.find((l) => !used.has(l)) || order[0];
+        changed = true;
+      }
+      let n = nerds.get(id);
+      if (!n || n.cx.look !== looks[id]) {
+        n = { id, k: null, x: 0, y: 0, key: 'busy', subs: [], cx: { look: looks[id], kind, seed, t: traits(id), ph: (seed % 997) / 158.7, n: -1, at: 0, top: null } };
+        const l = n.cx.look, first = HELPS[l] == null ? seed % 3 : HELPS[l];
+        n.cx.pile = l === 'A2' || (l !== 'A1' && l !== 'A3' && (seed >>> 5) % 2 === 1);
+        n.cx.dir = kind === 'build' || (seed >>> 7) % 2 ? -1 : 1;
+        n.cx.helpers = [first, (first + 1 + (seed >>> 9) % 2) % 3].map((i) => (kind === 'build' ? 'D' : 'C') + (i + 1));
+        nerds.set(id, n);
+      }
+      const who = String(job.session || job.project || 'Codex');
+      n.name = who.length > 11 ? who.slice(0, 10) + '…' : who;
+      n.who = who; n.what = job.title || '';
+      n.cx.since = job.started || job.created || Date.now();
+      n.cx.subs = Math.max(0, Math.min(2, job.subs | 0));
+      // A Claude session's cell goes first: one that needs this place moves the job's cell over.
+      if (n.k && inView(n.k) && !(hive.cells[n.k] && hive.cells[n.k].sid)) continue;
+      const had = n.k;
+      n.k = null; n.k = codexSlot();
+      if (n.k && !had) [n.x, n.y] = slotXY(n.k);
+    }
+    if (changed) try { localStorage.setItem(LOOKS_KEY, JSON.stringify(looks)); } catch (e) { /* private mode */ }
+  }
+  const codexTitle = (n) => `Codex for ${n.who}${n.what ? ' · ' + n.what : ''} · ${fmt((Date.now() - n.cx.since) / 1000)}`;
+
+  const drawCodex = (() => {
+    const INK = '#2b1a00', CREAM = '#fff4d8', HONEY = '#f5b83d', WAX = '#ffe09a', WOOD = '#8a5a2c', STEEL = '#c3ccd2', GLASS = '#8fd0d8', PETAL = '#f7b3b8', SKIN = '#3a2509';
+    const RED = '#c9503c', TEAL = '#3d8f8a', PLUM = '#8a5a9c', GREEN = '#5c9a55', NAVY = '#4668a8', RUST = '#d9772f', ROSE = '#e58a92';
+    const TINTS = [RED, TEAL, HONEY, NAVY, ROSE, GREEN, PLUM, RUST], FLOOR = 15, HEAD = 6.4, TAU = Math.PI * 2;
+    const still = matchMedia('(prefers-reduced-motion: reduce)');
+    const mix = (a, b, u) => '#' + [1, 3, 5].map((i) => { const p = parseInt(a.substr(i, 2), 16), q = parseInt(b.substr(i, 2), 16); return Math.round(p + (q - p) * u).toString(16).padStart(2, '0'); }).join('');
+    const light = (h, u) => mix(h, '#ffffff', u), dark = (h, u) => mix(h, INK, u);
+    const poly = (c, pts) => { c.beginPath(); pts.forEach(([x, y]) => c.lineTo(x, y)); c.closePath(); };
+    const oval = (c, x, y, rx, ry, a = 0) => { c.beginPath(); c.ellipse(x, y, rx, ry, a, 0, TAU); };
+    const box = (c, x, y, w, h, r) => { c.beginPath(); c.roundRect(x, y, w, h, r); };
+    const hex = (c, x, y, r, rot = 0) => { c.beginPath(); for (let i = 0; i < 6; i++) c.lineTo(x + r * Math.cos(Math.PI / 3 * i + rot), y + r * Math.sin(Math.PI / 3 * i + rot)); c.closePath(); };
+    const ink = (c, fill, lw = 1, stroke = INK) => { c.fillStyle = fill; c.fill(); if (lw) { c.lineWidth = lw; c.strokeStyle = stroke; c.lineJoin = 'round'; c.stroke(); } };
+    const pen = (c, color, lw) => { c.strokeStyle = color; c.lineWidth = lw; c.lineCap = 'round'; c.lineJoin = 'round'; c.stroke(); };
+    const line = (c, pts, color, lw) => { c.beginPath(); pts.forEach(([x, y]) => c.lineTo(x, y)); pen(c, color, lw); };
+    const curve = (c, x0, y0, x1, y1, x2, y2, color, lw) => { c.beginPath(); c.moveTo(x0, y0); c.quadraticCurveTo(x1, y1, x2, y2); pen(c, color, lw); };
+    const at = (c, x, y, a, fn) => { c.save(); c.translate(x, y); c.rotate(a); fn(c); c.restore(); };
+    // A thin cream rim around a drawing, so a dark head stays readable on a dark cell.
+    function rim(c, fn) {
+      const layer = () => { const o = document.createElement('canvas'); o.width = c.canvas.width; o.height = c.canvas.height; return o; };
+      const a = layer(), g = a.getContext('2d'), m = c.getTransform();
+      g.setTransform(m); fn(g);
+      const b = layer(), t = b.getContext('2d');
+      t.drawImage(a, 0, 0); t.globalCompositeOperation = 'source-in'; t.fillStyle = '#ffe9b4'; t.fillRect(0, 0, b.width, b.height);
+      c.setTransform(1, 0, 0, 1, 0, 0);
+      for (let i = 0; i < 12; i++) c.drawImage(b, Math.cos(i * Math.PI / 6) * 0.75 * m.a, Math.sin(i * Math.PI / 6) * 0.75 * m.a);
+      c.drawImage(a, 0, 0);
+    }
+    const part = (key, k, x, y, w, h, fn) => sprite('cx' + key, k, w, h, -x, -y, (c) => rim(c, fn));
+
+    // Books: lying (x, y is the middle of its foot), standing, open.
+    function flatBook(c, x, y, w, h, col, flip) {
+      c.save(); c.translate(x, y); if (flip) c.scale(-1, 1);
+      box(c, -w / 2, -h, w, h, [h * 0.45, 0.6, 0.6, h * 0.45]); ink(c, col, 0.9);
+      c.fillStyle = CREAM; c.fillRect(-w / 2 + h * 0.75, -h * 0.76, w - h * 0.75, h * 0.52);
+      c.restore();
+    }
+    function upBook(c, x, y, w, h, col, deco, fine) {
+      box(c, x, y - h, w, h, 0.7); ink(c, col, 0.9);
+      c.fillStyle = light(col, 0.62);
+      if (fine && deco === 1) { hex(c, x + w / 2, y - h * 0.62, w * 0.28); c.fill(); return; }
+      c.fillRect(x + 0.8, y - h + 2.4, w - 1.6, 1.6);
+      if (fine && !deco) c.fillRect(x + 0.8, y - 3, w - 1.6, 0.9);
+    }
+    function openBook(c, x, y, w, col, fine) {
+      c.save(); c.translate(x, y);
+      poly(c, [[-w - 1.4, -2.6], [w + 1.4, -2.6], [w + 3, 5], [1.4, 5.6], [0, 6.4], [-1.4, 5.6], [-w - 3, 5]]); ink(c, col, 1);
+      for (const s of [-1, 1]) {
+        c.beginPath(); c.moveTo(0, -2.2); c.quadraticCurveTo(s * w * 0.45, -5.4, s * w, -3.4); c.lineTo(s * (w + 1.4), 3.4); c.quadraticCurveTo(s * w * 0.5, 1.6, 0, 5); c.closePath(); ink(c, CREAM, 0.8);
+        for (let i = 0; i < (fine ? 3 : 2); i++) curve(c, s * 2.4, -1 + i * 2.2, s * w * 0.5, -2.8 + i * 2, s * (w - 1.4), -1.4 + i * 2, '#b79b68', fine ? 0.5 : 0.8);
+      }
+      c.restore();
+    }
+
+    // Hats: 0,0 is the middle of the head, h its radius.
+    const HATS = {
+      mortar(c, h, o, fine) {
+        const y = -h * 1.13, b = 1.6, s = o.side || -1, ex = s * h * (b - 0.22), len = o.len || 4;
+        c.beginPath(); c.moveTo(-h * 0.82, -h * 0.5); c.quadraticCurveTo(0, -h * 0.82, h * 0.82, -h * 0.5); c.lineTo(h * 0.74, y); c.lineTo(-h * 0.74, y); c.closePath(); ink(c, dark(o.color, 0.28), 0.9);
+        poly(c, [[-h * b, y + 0.1], [0.1 * h, y - h * 0.52], [h * b, y - 0.1], [-0.1 * h, y + h * 0.5]]); ink(c, light(o.color, 0.1), 1);
+        if (fine) line(c, [[-h * b + 1.6, y], [0.1 * h, y - h * 0.4]], light(o.color, 0.45), 0.5);
+        curve(c, 0, y, ex * 0.5, y - 0.6, ex, y + 0.6, o.tassel, 1.2); line(c, [[ex, y + 0.6], [ex, y + len]], o.tassel, 1.2);
+        poly(c, [[ex - 0.7, y + len], [ex + 0.7, y + len], [ex + 1.6, y + len + 3], [ex - 1.6, y + len + 3]]); ink(c, o.tassel, fine ? 0.6 : 0);
+      },
+      tam(c, h, o, fine) {
+        const y = -h * 1.08, s = o.side || -1;
+        c.beginPath(); c.moveTo(-h * 1.38, y + 0.5); c.bezierCurveTo(-h * 1.5, y - h * 0.78, h * 1.3, y - h * 0.95, h * 1.4, y + 0.1); c.bezierCurveTo(h * 1.3, y + h * 0.5, -h * 1.2, y + h * 0.6, -h * 1.38, y + 0.5); ink(c, o.color, 1);
+        if (fine) for (const k of [-0.6, 0, 0.6]) curve(c, 0, y - h * 0.5, k * h, y - h * 0.3, k * h * 1.4, y + h * 0.2, dark(o.color, 0.35), 0.5);
+        c.beginPath(); c.moveTo(-h * 0.86, -h * 0.5); c.quadraticCurveTo(0, -h * 0.84, h * 0.86, -h * 0.5); c.lineTo(h * 0.8, -h * 0.86); c.quadraticCurveTo(0, -h * 1.16, -h * 0.8, -h * 0.86); c.closePath(); ink(c, o.tassel, 0.8);
+        curve(c, 0, y - h * 0.52, h * 0.9 * s, y - h * 0.9, h * 1.35 * s, y, o.tassel, 1.2);
+        oval(c, h * 1.38 * s, y + 1, 1.1, 1.7); ink(c, o.tassel, 0);
+      },
+      hard(c, h, o, fine) {
+        c.beginPath(); c.moveTo(-h * 1.1, -h * 0.42); c.bezierCurveTo(-h * 1.15, -h * 1.95, h * 1.1, -h * 2, h * 1.1, -h * 0.42); c.closePath(); ink(c, o.color, 1);
+        if (!o.lamp && !o.badge) { c.beginPath(); c.moveTo(-h * 0.26, -h * 0.5); c.quadraticCurveTo(-h * 0.3, -h * 1.5, -h * 0.05, -h * 1.6); c.lineTo(h * 0.34, -h * 1.56); c.quadraticCurveTo(h * 0.32, -h * 1.3, h * 0.36, -h * 0.5); c.closePath(); ink(c, light(o.color, 0.32), fine ? 0.6 : 0); }
+        if (fine) curve(c, -h * 0.82, -h * 0.75, -h * 0.75, -h * 1.25, -h * 0.45, -h * 1.42, light(o.color, 0.7), 0.8);
+        box(c, -h * 1.24, -h * 0.6, h * 2.86, h * 0.34, h * 0.17); ink(c, light(o.color, 0.14), 0.9);
+        if (o.lamp) { oval(c, h * 0.8, -h * 1.02, h * 0.38, h * 0.38); ink(c, '#fffbe0', 0.9); }
+        if (o.badge) { hex(c, h * 0.06, -h * 1.06, h * 0.38); ink(c, HONEY, 0.8); }
+        if (o.muffs) { box(c, -h * 1.12, -h * 0.36, h * 0.5, h * 0.92, h * 0.24); ink(c, o.muffs, 0.8); }
+      },
+      // An open book worn as a roof.
+      book(c, h, o) {
+        const y = -h * 0.8;
+        poly(c, [[0, y - 4.4], [-8, y + 0.8], [-7.4, y + 3], [0, y - 1.8], [7.4, y + 3], [8, y + 0.8]]); ink(c, CREAM, 0.8);
+        poly(c, [[0, y - 6], [-9, y - 0.2], [-8.4, y + 1.6], [0, y - 3.8], [8.4, y + 1.6], [9, y - 0.2]]); ink(c, o.color, 0.9);
+      },
+    };
+
+    // ---------- the cast (all face right; drawn in the app's own bee units) ----------
+    const arm = (x, y) => (c) => curve(c, 6.6, 5, (x + 7) / 2, y + 4, x, y, INK, 1.4);
+    const page = (c, x, y) => at(c, x, y, 0.14, (c) => { poly(c, [[-5, -4.6], [4.6, -4.6], [5.6, 5.4], [-5.8, 5.4]]); ink(c, '#fffaf0', 1); for (const q of [-1.6, 1.8]) line(c, [[-2.8, q], [2.8, q]], NAVY, 1.1); });
+    const pencil = (c) => { poly(c, [[0, 0], [2.8, -1.4], [2.8, 1.4]]); ink(c, CREAM, 0.7); c.beginPath(); c.rect(2.8, -1.4, 7, 2.8); ink(c, RUST, 0.7); c.beginPath(); c.rect(9.8, -1.4, 2, 2.8); ink(c, ROSE, 0.7); };
+    const CAST = {
+      A1: { body: '#f5b83d', look: [0.4, 0.8], glasses: ['round', '#e9a92c'], hat: ['mortar', { color: NAVY, tassel: '#ffd24a' }], tilt: -0.04 },
+      A2: { body: '#ffd98a', three: true, plump: 1.1, nap: true, nod: 2.6, glasses: ['round', '#d8dfe4'], hat: ['mortar', { color: PLUM, tassel: '#ffe3a0', side: 1, len: 3.4 }], tilt: 0.2, fold: true },
+      A3: { body: '#efa21d', look: [0.5, 0.7], mouth: 'tongue', glasses: ['square', '#e4573d'], hat: ['mortar', { color: GREEN, tassel: '#fff1c2' }], tilt: -0.1, arm: arm(13, 7.4) },
+      A4: { body: '#e8952a', three: true, plump: 0.92, look: [0.1, -0.1], mouth: 'flat', glasses: ['round', '#6fa3bd', 0.34], hat: ['mortar', { color: '#b8453c', tassel: '#ffd24a' }], tilt: -0.12 },
+      A5: { body: '#ffcf6b', look: [0.5, -0.2], mouth: 'grin', glasses: ['cat', '#ff6f8b'], hat: ['mortar', { color: TEAL, tassel: '#ff9f6b' }], tilt: -0.08, arm: arm(22.6, 1.6) },
+      A6: { body: '#d98a14', three: true, plump: 1.06, look: [0.4, 0.3], mouth: 'none', glasses: ['round', '#ffd24a'], hat: ['tam', { color: '#b0404f', tassel: '#ffd24a' }], tache: true, arm: arm(20.6, 8.6) },
+      B1: { body: '#ffd24a', look: [0.6, 0.3], mouth: 'grin', hat: ['hard', { color: '#ffc21f' }], arm: arm(17, 4), build: 'house' },
+      B2: { body: '#efa21d', three: true, plump: 1.06, look: [0.5, 0.1], mouth: 'tongue', glasses: ['square', '#5b6a74', 0.46, '#bfe6ea'], hat: ['hard', { color: '#ef6f2e', lamp: true }], arm: arm(17, 5), build: 'rocket' },
+      B3: { body: '#ffcf6b', plump: 0.94, look: [0.6, 0.3], hat: ['hard', { color: '#f4efe2', badge: true }], tilt: -0.06, arm: arm(19, 5.6), build: 'mill' },
+      B4: { body: '#e8952a', look: [0.6, 0.3], mouth: 'flat', hat: ['hard', { color: '#3fa7a0', muffs: '#ffd24a' }], arm: arm(17, 4.6), build: 'boat' },
+      C1: { body: '#ffd24a', look: [0.4, 0.4], glasses: ['round', '#e9a92c'], hat: ['mortar', { color: NAVY, tassel: '#ffd24a', side: 1 }], item: (c) => page(c, 5, 13.4) },
+      C2: { body: '#f7c14f', three: true, plump: 0.88, look: [0.4, 0.2], glasses: ['square', '#e4573d'], hat: ['book', { color: GREEN }], item: (c) => at(c, 0.6, 14.4, -0.5, pencil) },
+      C3: { body: '#ffcf6b', look: [0.4, 0.3], glasses: ['cat', '#ff6f8b'], hat: ['tam', { color: TEAL, tassel: '#ff9f6b' }], item: (c) => at(c, 5, 13, 0.1, (c) => { box(c, -4.6, -5.2, 9.2, 10.4, 0.8); ink(c, PLUM, 1); hex(c, 0.4, 0, 2.4); ink(c, '#ffd24a', 0.7); }) },
+      D1: { body: '#f5b83d', look: [0.5, 0.5], hat: ['hard', { color: '#ffc21f' }], item: (c) => { hex(c, 3, 13.4, 5.8, Math.PI / 6); ink(c, WAX, 1.1); hex(c, 3, 13.4, 2.6, Math.PI / 6); ink(c, '#f2bf55', 0.8, '#c98a2a'); } },
+      D2: { body: '#e8952a', three: true, look: [0.5, 0], hat: ['hard', { color: '#ef6f2e', badge: true }], item: (c) => at(c, 4, 12.4, 0.5, (c) => { c.beginPath(); c.rect(-1.6, 0, 3.2, 7); ink(c, STEEL, 0.9); hex(c, 0, -1, 4); ink(c, '#dfe5e8', 1); }) },
+      D3: { body: '#ffd98a', plump: 0.9, look: [0.5, 0.4], hat: ['hard', { color: '#3fa7a0' }], item: (c) => { box(c, -10, 9.4, 27, 5, 0.8); ink(c, '#c48a4a', 1); line(c, [[-6.6, 11.9], [8, 11.9]], WOOD, 0.9); } },
+    };
+    function face(c, s, fine, blink) {
+      const h = HEAD, g = s.glasses, y = 1, X = [-1.4, 4.3], shut = s.nap || blink, col = g && g[1];
+      X.forEach((x, i) => {
+        const r = i ? 2.65 : 3, look = s.look || [0, 0];
+        if (!g) {
+          if (shut) { c.beginPath(); c.arc(x, y, r * 0.55, 0.15 * Math.PI, 0.85 * Math.PI); pen(c, CREAM, 0.9); return; }
+          oval(c, x, y, r * 0.72, r * 0.95); ink(c, '#fff', 0);
+          oval(c, x + look[0], y + look[1], r * 0.4, r * 0.52); ink(c, INK, 0); return;
+        }
+        if (g[0] === 'square') box(c, x - r, y - r * 0.86, r * 2, r * 1.72, r * 0.3);
+        else if (g[0] === 'cat') {
+          // Upswept corners, wide apart: the pointed tips carry the shape when it is tiny.
+          const q = i ? 1 : -1;
+          c.beginPath(); c.moveTo(x - q * r * 0.86, y - r * 0.6); c.lineTo(x + q * r * (i ? 1.5 : 1.36), y - r * 1.36); c.bezierCurveTo(x + q * r * 1.15, y + r * 1.25, x - q * r * 0.86, y + r * 1.25, x - q * r * 0.86, y - r * 0.6); c.closePath();
+        } else oval(c, x, y, r, r);
+        ink(c, s.nap ? '#8fb3b5' : g[3] || '#fffdf6', g[0] === 'cat' ? 1.05 : 1.1, col);
+        if (shut) { c.beginPath(); c.arc(x, y + 0.2, r * 0.5, 0.1 * Math.PI, 0.9 * Math.PI); pen(c, INK, 0.9); return; }
+        const e = r * (g[2] || 0.44);
+        oval(c, x + look[0], y + look[1] + (g[0] === 'cat' ? 0.3 : 0), e, e * 1.08); ink(c, INK, 0);
+        if (fine) { oval(c, x + look[0] + 0.4, y + look[1] - 0.5, 0.38, 0.38); ink(c, '#fff', 0); }
+      });
+      if (g) { line(c, [[1.4, y - 0.2], [1.8, y - 0.2]], col, 1.1); line(c, [[-4.4, y - 0.4], [-h * 0.95, y - 1]], col, 0.9); }
+      if (s.tache) for (const q of [-1, 1]) { c.beginPath(); c.moveTo(1.7, 3.5); c.quadraticCurveTo(1.7 + q * 3.4, 2.8, 1.7 + q * 6.4, 6.4); c.quadraticCurveTo(1.7 + q * 2.6, 7.4, 1.7, 5.4); c.closePath(); ink(c, '#fffaf0', fine ? 0.6 : 0.5); }
+      if (!fine) return;
+      for (const x of [-3.8, 5.6]) { oval(c, x, h * 0.62, 1, 0.65); ink(c, 'rgba(240,120,90,0.75)', 0); }
+      const mx = 1.6, my = h * 0.7, mo = s.mouth || 'smile';
+      if (mo === 'none') return;
+      c.beginPath();
+      if (s.nap) { c.ellipse(mx, my + 0.2, 0.7, 0.9, 0, 0, TAU); ink(c, '#d2614e', 0); return; }
+      if (mo === 'grin') { c.moveTo(mx - 1.4, my - 0.4); c.quadraticCurveTo(mx, my + 2.2, mx + 1.4, my - 0.4); ink(c, '#fff', 0); return; }
+      c.moveTo(mx - 1.2, my); if (mo === 'flat') c.lineTo(mx + 1.2, my); else c.quadraticCurveTo(mx, my + 1.2, mx + 1.2, my - 0.1);
+      pen(c, CREAM, 0.7);
+      if (mo === 'tongue') { oval(c, mx + 0.8, my + 0.9, 0.65, 0.8); ink(c, '#f08a8a', 0); }
+    }
+    // The app's bee (beeBody) with a head big enough for a face.
+    function body(c, s, fine, blink, item) {
+      const rx = 9 * (s.plump || 1), ry = 6, hx = rx + HEAD * 0.42, hy = -2.4 + (s.nod || 0);
+      line(c, [[-rx, 1], [-rx - 3, 1.6]], INK, 1.4);
+      if (item) { line(c, [[0, 6], [1, 10]], INK, 1.3); line(c, [[5, 5.6], [6, 9.6]], INK, 1.3); s.item(c); }
+      oval(c, 0, 1, rx, ry); c.fillStyle = s.body; c.fill();
+      c.save(); c.clip(); c.fillStyle = INK;
+      for (const x of (s.three ? [-5.8, -2, 1.8] : [-4.6, 0.6])) c.fillRect(x - (s.three ? 1.1 : 1.5), -ry, s.three ? 2.2 : 3, ry * 2 + 2);
+      if (fine) { oval(c, -1, -2.6, rx * 0.7, 1.3); ink(c, 'rgba(255,255,255,0.22)', 0); }
+      c.restore();
+      oval(c, 0, 1, rx, ry); c.strokeStyle = INK; c.lineWidth = 1; c.stroke();
+      if (fine && !s.fold && !item) for (const x of [-4, -1, 2.4]) line(c, [[x, 6.4], [x + 0.8, 8.4]], INK, 1.1);
+      if (s.arm) s.arm(c);
+      c.translate(hx, hy); c.rotate(s.tilt || 0);
+      if (fine) for (const [x0, y0, x1, y1] of [[4, -3.4, 10, -7], [5.2, -2.2, 12, -3]]) { curve(c, x0, y0, x0 + 1.6, y1, x1, y1, INK, 0.9); oval(c, x1, y1, 0.8, 0.8); ink(c, INK, 0); }
+      oval(c, 0, 0, HEAD, HEAD); ink(c, fine ? SKIN : INK, 1);
+      face(c, s, fine, blink);
+      c.translate(0, s.hat[0] === 'hard' ? -0.4 : -0.8);
+      HATS[s.hat[0]](c, HEAD, s.hat[1], fine);
+    }
+    const bodySprite = (key, k, fine, blink, item) => part(`b${key}${fine ? 1 : 0}${blink ? 1 : 0}${item ? 1 : 0}`, k, -17, -21, 47, 43, (c) => body(c, CAST[key], fine, blink, item));
+
+    // ---------- what they hold; each turns about its own grip ----------
+    const TOOLS = {
+      pencil,
+      stack: (c) => [[NAVY, 22], [HONEY, 18], [ROSE, 21]].forEach(([col, w], i) => flatBook(c, i % 2 ? -1 : 0.6, 14.4 - i * 4.8, w, 4.8, col, i % 2)),
+      pad: (c) => { poly(c, [[-9.6, -4], [7.6, -4], [10, 5], [-12, 5]]); ink(c, '#fffaf0', 1); poly(c, [[-9.6, -4], [7.6, -4], [8.2, -1.8], [-10.2, -1.8]]); ink(c, GREEN, 0.9); line(c, [[-8.6, 1], [-1, 1]], NAVY, 1); line(c, [[-9.2, 3.2], [-4, 3.2]], NAVY, 1); },
+      open: (c, fine) => openBook(c, 0, 0, 11, RED, fine),
+      bulb: (c) => { hex(c, 0, -6, 4.6, Math.PI / 6); ink(c, '#b9a878', 1); box(c, -1.9, -2, 3.8, 3, 0.6); ink(c, STEEL, 0.8); },
+      bulbOn: (c) => { hex(c, 0, -6, 4.6, Math.PI / 6); ink(c, '#fff0a0', 1); box(c, -1.9, -2, 3.8, 3, 0.6); ink(c, STEEL, 0.8); for (let i = 0; i < 6; i++) { const a = Math.PI * (0.9 + i * 0.24); line(c, [[Math.cos(a) * 6.6, -6 + Math.sin(a) * 6.6], [Math.cos(a) * 8.6, -6 + Math.sin(a) * 8.6]], '#ffe48a', 1.2); } },
+      lens: (c) => { line(c, [[0, 1.6], [0, -2]], INK, 3); line(c, [[0, 1.4], [0, -2]], '#b57a3c', 1.5); oval(c, 0, -6, 4.2, 4.2); ink(c, '#cfe9ee', 2.4); oval(c, 0, -6, 4.2, 4.2); pen(c, HONEY, 1.1); },
+      hammer: (c) => { box(c, -1, -9, 2, 11, 0.6); ink(c, '#b57a3c', 0.8); box(c, -4, -12.6, 8, 4.2, 0.7); ink(c, STEEL, 0.9); },
+      wrench: (c) => { c.beginPath(); c.moveTo(-1.2, 2); c.lineTo(-1.2, -6); c.arc(0, -8.4, 3, 2.1, Math.PI * 1.5 - 0.45); c.lineTo(-1, -8); c.lineTo(1, -8); c.lineTo(1.2, -11); c.arc(0, -8.4, 3, -Math.PI / 2 + 0.45, 1.05); c.lineTo(1.2, 2); c.closePath(); ink(c, STEEL, 0.9); },
+      petal: (c) => { oval(c, 3.6, -2.4, 6.4, 3.8, -0.5); ink(c, PETAL, 1); curve(c, -0.4, -0.4, 3, -3.4, 7, -4.4, ROSE, 0.9); },
+      brush: (c) => { box(c, -0.9, -6, 1.8, 8, 0.6); ink(c, '#b57a3c', 0.8); c.beginPath(); c.rect(-1.9, -8, 3.8, 2.2); ink(c, STEEL, 0.8); c.beginPath(); c.moveTo(-2, -8); c.quadraticCurveTo(-2.4, -11, 0.4, -13); c.quadraticCurveTo(2.6, -10.6, 2, -8); c.closePath(); ink(c, ROSE, 0.8); },
+    };
+    const tool = (name, k, fine) => part(`t${name}${fine ? 1 : 0}`, k, -16, -18, 32, 34, (c) => TOOLS[name](c, fine));
+
+    // ---------- things being built: parts in order, so progress is how many of them are solid ----------
+    const P = (fill, path, extra) => ({ fill, path, extra });
+    const BUILDS = {
+      house() {
+        const a = [P(WOOD, (c) => box(c, -17, -3, 34, 3, 1))], r = 4.6, dx = r * Math.sqrt(3), tint = [WAX, '#f7cd6c', '#ffd98a', '#f2bf55'];
+        for (let j = 0; j < 2; j++) for (let i = 0; i < 3 + j; i++) {
+          const x = (i - 1 - j / 2) * dx, y = -7.5 - j * r * 1.5;
+          if (!j && i === 1) a.push(P('#a5602c', (c) => { c.beginPath(); c.moveTo(-3.2, -3); c.lineTo(-3.2, -8.6); c.arc(0, -8.6, 3.2, Math.PI, 0); c.lineTo(3.2, -3); c.closePath(); }));
+          else a.push(P(tint[(i + j * 2) % 4], (c) => hex(c, x, y, r, Math.PI / 6), j ? null : (c) => { hex(c, x, y, 1.8, Math.PI / 6); ink(c, GLASS, 0.6); }));
+        }
+        for (const s of [-1, 1]) a.push(P(s < 0 ? RED : '#db6a50', (c) => poly(c, [[19 * s, -17.4], [0, -31], [0, -17.4]]), s < 0 ? null : (c) => { hex(c, 0, -21.6, 2.6); ink(c, GLASS, 0.8); }));
+        a.push(P('#ffd24a', (c) => poly(c, [[0, -31], [0, -38], [7, -35.8], [0, -33.6]])));
+        return a;
+      },
+      rocket: () => [
+        P(WOOD, (c) => box(c, -14, -3, 28, 3, 1)),
+        ...[-1, 1].map((s) => P(RED, (c) => { c.beginPath(); c.moveTo(6 * s, -15); c.quadraticCurveTo(13 * s, -11, 12.4 * s, -3.4); c.lineTo(5.6 * s, -7); c.closePath(); })),
+        P(WAX, (c) => poly(c, [[-5.6, -5.4], [-7.3, -13], [7.3, -13], [5.6, -5.4]])),
+        P(INK, (c) => poly(c, [[-7.3, -13], [-7.7, -17], [7.7, -17], [7.3, -13]])),
+        P(WAX, (c) => poly(c, [[-7.7, -17], [-6.6, -27], [6.6, -27], [7.7, -17]]), (c) => { oval(c, 0, -22, 3.1, 3.1); ink(c, GLASS, 1); }),
+        P(INK, (c) => poly(c, [[-6.6, -27], [-5.4, -30], [5.4, -30], [6.6, -27]])),
+        P('#f2a33a', (c) => { c.beginPath(); c.moveTo(-5.4, -30); c.quadraticCurveTo(-3.6, -36, 0, -38.6); c.quadraticCurveTo(3.6, -36, 5.4, -30); c.closePath(); }),
+        P(INK, (c) => { c.beginPath(); c.arc(-4.4, -42, 1.3, 0, TAU); c.moveTo(5.7, -42); c.arc(4.4, -42, 1.3, 0, TAU); }),
+      ],
+      mill() {
+        const a = [P(GREEN, (c) => oval(c, 0, -1.2, 15, 2.6)),
+          P('#f4e2b8', (c) => poly(c, [[-7, -2], [7, -2], [5.6, -12], [-5.6, -12]]), (c) => { c.beginPath(); c.moveTo(-2, -2.2); c.lineTo(-2, -6); c.arc(0, -6, 2, Math.PI, 0); c.lineTo(2, -2.2); c.closePath(); ink(c, '#a5602c', 0.7); }),
+          P(WAX, (c) => poly(c, [[-5.6, -12], [5.6, -12], [4.4, -21], [-4.4, -21]])),
+          P(TEAL, (c) => { c.beginPath(); c.moveTo(-5.6, -21); c.quadraticCurveTo(-4.6, -29.4, 0, -29.6); c.quadraticCurveTo(4.6, -29.4, 5.6, -21); c.closePath(); }),
+          P(HONEY, (c) => oval(c, 0, -24, 2.7, 2.7))];
+        for (let i = 0; i < 6; i++) { const t = Math.PI / 3 * i + 1.9; a.push(P(i % 2 ? PETAL : '#fbd3d0', (c) => oval(c, Math.cos(t) * 8.2, -24 + Math.sin(t) * 8.2, 5.6, 3.3, t))); }
+        return a;
+      },
+      boat: () => [
+        P('#9a632f', (c) => { c.beginPath(); c.moveTo(-16, -9); c.quadraticCurveTo(-12, 0, -5, 0); c.lineTo(6, 0); c.quadraticCurveTo(13, 0, 17, -10); c.quadraticCurveTo(0, -6.6, -16, -9); c.closePath(); }),
+        P(HONEY, (c) => poly(c, [[-12.8, -5.4], [0, -3.8], [14, -6], [12.8, -3.8], [0, -1.9], [-11.4, -3.6]])),
+        P('#b57a3c', (c) => box(c, -1, -36, 2, 28.4, 0.8)),
+        P(PETAL, (c) => { c.beginPath(); c.moveTo(-1.6, -30); c.bezierCurveTo(-13, -26, -14, -15, -1.6, -11); c.closePath(); }, (c) => curve(c, -2.4, -13, -7, -18, -7.6, -23, ROSE, 0.8)),
+        P('#fbd3d0', (c) => { c.beginPath(); c.moveTo(1.6, -33); c.bezierCurveTo(17, -29, 18, -16, 1.6, -11); c.closePath(); }, (c) => curve(c, 2.4, -13, 8, -19, 9, -26, ROSE, 0.8)),
+        P('#ffd24a', (c) => poly(c, [[0, -36], [0, -41], [-7.5, -39], [0, -36.6]])),
+      ],
+    };
+    const PARTS = Object.fromEntries(Object.entries(BUILDS).map(([k, f]) => [k, f()]));
+    // The standing books of a shelf cell, in the order they arrive: two rows, each cell in its own colors.
+    function shelf(seed) {
+      const out = [], r = rng(seed);
+      for (const [y, a, n] of [[FLOOR, -32, 9], [FLOOR - 17, -38.5, 11]]) for (let i = 0; i < n; i++) out.push([a + i * 7.05, y, 13 + [0, 2, 1, -1][Math.floor(r() * 4)], TINTS[(seed + i * 3 + (n > 9 ? 1 : 0)) % 8], Math.floor(r() * 3)]);
+      return out;
+    }
+    const PILE = 7, THICK = 4.2;
+    const total = (s) => (s.kind === 'build' ? PARTS[CAST[s.look].build].length : s.pile ? PILE : 20);
+    // The cell behind the bee: its back wall, what has been gathered or built so far, and the floor for the name.
+    function room(c, s, n, fine, day) {
+      const bp = s.kind === 'build', r = R - 3, g = c.createLinearGradient(0, -R, 0, R);
+      const tones = bp ? (day ? ['#d3e8ef', '#b2d3e0'] : ['#29475c', '#1d3548']) : day ? ['#fff3d2', '#f1dba6'] : ['#4a3720', '#35260f'];
+      g.addColorStop(0, tones[0]); g.addColorStop(1, tones[1]);
+      hex(c, 0, 0, r); c.save(); c.clip();
+      c.fillStyle = g; c.fillRect(-R, -R, 2 * R, 2 * R);
+      if (bp) {
+        c.strokeStyle = day ? 'rgba(40,100,130,0.13)' : 'rgba(170,215,235,0.12)'; c.lineWidth = 0.7;
+        for (let q = -5; q <= 5; q++) for (let j = -4; j <= 4; j++) { hex(c, q * 9.9, (j + (q & 1) / 2) * 11.43, 6.2); c.stroke(); }
+        const parts = PARTS[CAST[s.look].build];
+        c.save(); c.translate(-17, FLOOR); c.scale(0.98, 0.98);
+        c.setLineDash([1.8, 1.8]); c.strokeStyle = day ? 'rgba(38,92,122,0.8)' : 'rgba(205,236,248,0.85)'; c.lineWidth = 1;
+        for (const p of parts.slice(n)) { p.path(c); c.stroke(); }
+        c.setLineDash([]);
+        for (const p of parts.slice(0, n)) { p.path(c); ink(c, p.fill, 0.95); if (p.extra) p.extra(c); }
+        c.restore();
+      } else if (s.pile) {
+        for (let i = 0; i < n; i++) flatBook(c, [0, 2.4, -2, 1.4, -1.6, 1, -0.6][(i + s.seed) % 7], FLOOR - i * THICK, [47, 40, 44, 37, 41, 35, 39][i], THICK, TINTS[(i * 3 + s.seed) % 8], (i + s.seed) % 2);
+      } else {
+        const all = shelf(s.seed);
+        if (n > 9) { c.beginPath(); c.rect(-R, FLOOR - 17, 2 * R, 1.8); ink(c, '#c79a4a', 0.6); }
+        all.slice(0, n).forEach(([x, y, h, col, deco]) => upBook(c, x, y, 7, h, col, deco, fine));
+      }
+      c.fillStyle = bp ? '#d8b072' : '#a8742f'; c.fillRect(-R, FLOOR, 2 * R, R);
+      c.fillStyle = bp ? '#efcf96' : '#c99548'; c.fillRect(-R, FLOOR, 2 * R, 1.6);
+      line(c, [[-R, FLOOR], [R, FLOOR]], INK, 0.8);
+      c.restore();
+    }
+    const roomSprite = (s, k, n, fine, day) => sprite(`cxr${s.seed}${s.look}${n}${fine ? 1 : 0}${day ? 1 : 0}`, k, 2 * R, 2 * R, R, R, (c) => room(c, s, n, fine, day));
+
+    const wave = (x) => 0.5 - 0.5 * Math.cos(Math.PI * Math.max(0, Math.min(1, x)));
+    const cycle = (time, period, ph) => { const u = time / period + ph; return u - Math.floor(u); };
+    function wings(c, b, k, t, time, w, fold) {
+      const s = part('w', k, -5, -11.6, 10, 13, (g) => { oval(g, 0, -5, 4, 6); ink(g, '#fffdf8', 0.8, '#8d7a58'); });
+      for (const [x, a, rate, ph] of [[-3, -20, t.flapA, 0], [1.6, -4, t.flapB, 1.3]]) {
+        const fl = fold ? 0.8 : 0.62 + 0.38 * Math.sin(time * Math.PI / rate + ph);
+        c.globalAlpha = 0.85; stamp(c, mS(mR(mT(b, x, -2), (a + t.wingTilt * 0.5 - (fold ? 16 : 0)) * Math.PI / 180), w, w * fl), s);
+      }
+      c.globalAlpha = 1;
+    }
+    // The job each bee is busy with. `b` is the bee's own matrix, `cm` the cell's, (x, y) the bee's place in the cell.
+    const ACTS = {
+      // Reads, and turns a page now and then.
+      A1(c, b, cm, k, fine, time, s) {
+        const m = mT(b, 5, 14); stamp(c, m, tool('open', k, fine));
+        const u = cycle(time, 4.6 + s.t.fx1, s.ph) * 7;
+        if (u < 1) { const a = Math.PI * wave(u), x = 11 * Math.cos(a), y = -3 - 6 * Math.sin(a); put(c, m); c.beginPath(); c.moveTo(0, -2.2); c.lineTo(x, y); c.lineTo(x * 1.1, y + 6.8); c.lineTo(0, 5); c.closePath(); ink(c, '#fffdf4', 0.8); }
+      },
+      // Sleeps on the pile; three Zs drift up.
+      A2(c, b, cm, k, fine, time, s, x, y) {
+        c.lineWidth = 1.5; c.lineCap = 'round'; c.lineJoin = 'round'; c.strokeStyle = H.colors.day ? '#8a5a2c' : '#ffe9b4';
+        for (let i = 0; i < 3; i++) {
+          const u = cycle(time, 4.4 + s.t.fy1, s.ph + i / 3), z = 1.3 + 1.5 * u;
+          put(c, mT(cm, x + s.dir * (15 + 5 * u + 1.6 * Math.sin(u * 7)), y - 10 - 15 * u));
+          c.globalAlpha = Math.min(1, u * 5, (1 - u) * 3);
+          c.beginPath(); c.moveTo(-z, -z); c.lineTo(z, -z); c.lineTo(-z, z); c.lineTo(z, z); c.stroke();
+        }
+        c.globalAlpha = 1;
+      },
+      // Writes a line, lifts the pencil, thinks, writes on.
+      A3(c, b, cm, k, fine, time, s) {
+        stamp(c, mT(b, 9, 14), tool('pad', k, fine));
+        const u = cycle(time, 3.4 + s.t.fx1, s.ph), w = Math.min(1, u / 0.7), up = u > 0.7 ? Math.sin((u - 0.7) / 0.3 * Math.PI) : 0;
+        stamp(c, mR(mT(b, (u > 0.7 ? 13 - 8 * wave((u - 0.7) / 0.3) : 5 + 8 * w), 15.6 - 5 * up + (up ? 0 : 0.7 * Math.sin(time * 17 + s.ph))), -1 + 0.1 * Math.sin(time * 9)), tool('pencil', k, fine));
+      },
+      // Hauls a stack that swings a little behind; a drop of sweat.
+      A4(c, b, cm, k, fine, time, s) {
+        stamp(c, mR(mT(b, 1, 6.4 + 0.7 * Math.sin(time * 2.3 + s.ph)), 0.06 * Math.sin(time * 1.7 + s.ph)), tool('stack', k, fine));
+        const u = cycle(time, 2.6 + s.t.fy1, s.ph) * 2;
+        if (u < 1) { put(c, mT(b, 21 + u * 2, -4 + 9 * u * u)); c.globalAlpha = 1 - u * u; c.beginPath(); c.moveTo(0, -2.6); c.quadraticCurveTo(2.2, 1, 0, 1.4); c.quadraticCurveTo(-2.2, 1, 0, -2.6); c.fillStyle = '#7fcbe0'; c.fill(); c.globalAlpha = 1; }
+      },
+      // An idea: the bulb goes on for a moment.
+      A5(c, b, cm, k, fine, time, s) {
+        const u = cycle(time, 5.4 + s.t.fx1 * 1.5, s.ph), on = u < 0.42 && !(u > 0.03 && u < 0.05), pop = u < 0.42 ? Math.sin(Math.min(1, u / 0.08) * Math.PI) * 0.18 : 0;
+        const m = mT(b, 23.4, 1); stamp(c, mS(m, 1 + pop, 1 + pop), tool(on ? 'bulbOn' : 'bulb', k, fine));
+      },
+      // Looks a detail over; the lens catches the light.
+      A6(c, b, cm, k, fine, time, s) {
+        const m = mR(mT(b, 21 + 1.2 * Math.sin(time * 0.9 + s.ph), 8.4 + 0.9 * Math.sin(time * 1.3 + s.ph)), 0.3 + 0.13 * Math.sin(time * 0.7 + s.ph));
+        stamp(c, m, tool('lens', k, fine));
+        const u = cycle(time, 3.8 + s.t.fy1, s.ph) * 6;
+        if (u < 1) { put(c, m); c.globalAlpha = Math.sin(u * Math.PI); line(c, [[-2.6 + 3 * u, -4.4], [0.2 + 3 * u, -8]], '#ffffff', 1.3); c.globalAlpha = 1; }
+      },
+      // Two or three taps, then a look at the work.
+      B1(c, b, cm, k, fine, time, s) {
+        const u = cycle(time, 2.6 + s.t.fx1 * 0.6, s.ph), taps = u < 0.6 ? (u / 0.6) * 3 % 1 : 0, hit = taps < 0.35 ? taps / 0.35 : 1 - (taps - 0.35) / 0.65;
+        const m = mT(b, 17, 4); stamp(c, mR(m, 0.3 + 0.6 * wave(hit)), tool('hammer', k, fine));
+        if (u < 0.6 && taps > 0.3 && taps < 0.55) { put(c, m); line(c, [[12.4, -11], [14.4, -13.4]], '#ffe48a', 1.2); line(c, [[13.6, -7.4], [16.4, -7.8]], '#ffe48a', 1.2); }
+      },
+      B2(c, b, cm, k, fine, time, s) {
+        const u = cycle(time, 2.2 + s.t.fx1 * 0.5, s.ph);
+        stamp(c, mR(mT(b, 17, 5), 1.05 - 0.6 * (u < 0.6 ? wave(u / 0.6) : 1 - wave((u - 0.6) / 0.4))), tool('wrench', k, fine));
+      },
+      B3(c, b, cm, k, fine, time, s) { stamp(c, mR(mT(b, 19.4, 5.4), 0.16 * Math.sin(time * 1.6 + s.ph) + 0.06 * Math.sin(time * 3.7)), tool('petal', k, fine)); },
+      B4(c, b, cm, k, fine, time, s) { stamp(c, mR(mT(b, 17, 4.6 + 1.4 * Math.sin(time * 2.4 + s.ph)), 0.75 + 0.3 * Math.sin(time * 2.4 + s.ph + 0.8)), tool('brush', k, fine)); },
+    };
+    // A helper carries something in, hands it over and goes back for more, inside the cell.
+    function helper(c, cm, s, i, time, fine, k0) {
+      const key = s.helpers[i], P0 = 5.6 + ((s.seed >>> (4 + i * 6)) % 100) / 40, u = cycle(time, P0, s.ph * 0.37 + i * 0.47), bp = s.kind === 'build';
+      const [x0, y0, x1, y1] = bp ? (i ? [4, -28, -14, -20] : [27, 9, 1, 7]) : i ? [-s.dir * 27, -13, -s.dir * 17, -22] : [-s.dir * 28, 7, -s.dir * 12, 8];
+      const go = u < 0.42 ? wave(u / 0.42) : u < 0.52 ? 1 : u < 0.92 ? 1 - wave((u - 0.52) / 0.4) : 0, back = u >= 0.5 && u < 0.94;
+      const x = x0 + (x1 - x0) * go, y = y0 + (y1 - y0) * go - 5 * Math.sin(Math.PI * go) + 1.2 * Math.sin(time * 2.9 + s.ph + i * 2);
+      const size = 0.66, b = mS(mT(cm, x, y), (x1 > x0 ? 1 : -1) * (back ? -1 : 1) * size, size), k = k0 * size;
+      wings(c, b, k, s.t, time + i * 0.031 + 0.017, 1, false);
+      stamp(c, b, bodySprite(key, k, fine, false, !back));
+    }
+    return function drawCodex(c, m, cell, now, clock) {
+      const s = cell.cx, t = s.t, col = H.colors, bp = s.kind === 'build';
+      const time = still.matches ? s.ph * 3 : clock;
+      let hv = H.hoverT.get(cell.k) || 0;
+      hv += ((H.hover === cell.k ? 1 : 0) - hv) * 0.22;
+      H.hoverT.set(cell.k, hv);
+      const sc = 1 + 0.07 * hv - (H.pressed === cell.k ? 0.07 : 0);
+      const cm = mS(mT(m, cell.x, cell.y - 4 * hv), sc, sc), k = pxScale(cm), fine = k >= 1.7;
+      // No progress to read from a job: half full after 3 minutes, then slower and slower, never above 88%.
+      const all = total(s), n = Math.max(1, Math.min(all - 1, Math.floor(all * 0.88 * (1 - Math.exp(-Math.max(0, now - s.since) / 214000)) + 0.5)));
+      if (n !== s.n) { s.at = s.n < 0 || still.matches ? 0 : clock; s.was = s.n; s.n = n; }
+      const fresh = s.at ? Math.min(1, (clock - s.at) / 0.7) : 1;
+      if (fresh < 1) { stamp(c, cm, roomSprite(s, k, s.was, fine, col.day)); c.globalAlpha = wave(fresh); }
+      stamp(c, cm, roomSprite(s, k, n, fine, col.day));
+      c.globalAlpha = 1;
+      // The same wall as a working session's cell: it grows and settles, never quite closed.
+      const r = R - 4, per = 6 * r, start = (s.ph % 1) * per;
+      stamp(c, cm, sprite(`d${col.line}${r}`, k, 2 * r + 4, 2 * r + 4, r + 2, r + 2, (g) => {
+        g.lineJoin = 'round'; hexCtx(g, 0, 0, r); g.setLineDash([3, 4]); g.strokeStyle = col.line; g.lineWidth = 1.4; g.stroke();
+      }));
+      put(c, cm);
+      hexArc(c, r, start, Math.min(per, start + per * (0.75 + 0.2 * (0.6 * Math.sin(time * t.buildA + s.ph) + 0.4 * Math.sin(time * t.buildB + s.ph * 2.3)))));
+      c.lineJoin = 'round'; c.strokeStyle = col.honey; c.lineWidth = 3; c.stroke();
+      const lab = label(cell.name, H.mt > 0.5 ? 1.3 : 1);
+      c.drawImage(lab.cv, -lab.w / 2, FLOOR + 13 - lab.base, lab.w, lab.h);
+      // The bee: on its pile, over its shelf or beside its build, with a small calm sway.
+      const nap = s.look === 'A2', [wx, wy] = beeAt(t, time * 0.6, s.ph), size = bp ? 1.08 : s.pile ? 1.08 : 1.14;
+      const low = s.look === 'A4' ? 17 : nap ? 7.4 : 9.4;
+      const home = bp ? -9 : s.pile ? FLOOR - n * THICK - low * size : s.look === 'A4' ? -10 : s.look === 'A1' || s.look === 'A3' ? -9.4 : -7;
+      s.top = s.top == null || still.matches ? home : s.top + (home - s.top) * 0.08;
+      const x = (bp ? 17 : (s.look === 'A5' || s.look === 'A6' ? -8 : -4) * s.dir) + (nap ? 0 : wx * (bp ? 0.12 : 0.2)), y = Math.max(-21, s.top) + (nap ? 0.4 * Math.sin(time * 1.5 + s.ph) : wy * 0.2);
+      if (s.subs > 1) helper(c, cm, s, 1, time, fine, k);
+      const b = mR(mS(mT(cm, x, y), s.dir * size, size * (nap ? 1 + 0.02 * Math.sin(time * 1.5 + s.ph) : 1)), nap ? 0 : 0.035 * Math.sin(time * t.fy1 + s.ph)), bk = k * size;
+      wings(c, b, bk, t, time, 1, nap);
+      stamp(c, b, bodySprite(s.look, bk, fine, !nap && cycle(time, 3.7 + t.fx2, s.ph) < 0.035, false));
+      ACTS[s.look](c, b, cm, bk, fine, time, s, x, y);
+      if (s.subs) helper(c, cm, s, 0, time, fine, k);
+    };
+  })();
+
   if (document.fonts) document.fonts.addEventListener('loadingdone', () => { labels.clear(); sprites.clear(); });
   // covered: the app found the window fully hidden behind others (no frames, no rebuilds until it shows again).
   let frameTimer = 0, rafId = 0, outOfView = false, covered = false, staleWhileCovered = false;
@@ -863,12 +1330,14 @@
   // Each cell's place on screen (pixels) and scale, eased from the honeycomb (e 0) to the row (e 1).
   function placeCells(e) {
     const n = Math.max(1, H.cells.length);
-    const rs = Math.min(1, (map.miniH - map.rowTop - 8) / ROW_H, (map.w - 36) / (n * ROW));
-    const rox = (map.w - n * ROW * rs) / 2, roy = map.rowTop;
-    H.labelK = map.dpr * Math.max(map.s, rs);
+    const fit = (rows) => Math.min(1, (map.miniH - map.rowTop - 8) / (rows * ROW_H), (map.w - 36) / (Math.ceil(n / rows) * ROW));
+    // Codex cells can make the row long: two rows when that gives larger cells.
+    const rows = nerds.size && fit(2) > fit(1) ? 2 : 1, per = Math.ceil(n / rows), rs = fit(rows);
+    H.labelK = map.dpr * Math.max(map.full * map.zoomTo, rs);
     return H.cells.map((cell, i) => {
       const fx = map.ox + cell.x * map.s, fy = map.oy + cell.y * map.s;
-      const rx = rox + (i * ROW + ROW / 2) * rs, ry = roy + (ROW_H / 2 + 2) * rs;
+      const row = Math.floor(i / per), count = row < rows - 1 ? per : n - per * row;
+      const rx = map.w / 2 + (i % per - (count - 1) / 2) * ROW * rs, ry = map.rowTop + (row * ROW_H + ROW_H / 2 + 2) * rs;
       return { cell, px: fx + (rx - fx) * e, py: fy + (ry - fy) * e, s: map.s + (rs - map.s) * e };
     });
   }
@@ -896,6 +1365,14 @@
     }
     H.mtAt = nowMs;
     const e = 1 - Math.pow(1 - H.mt, 4);
+    // Codex cells coming or going: the hive zooms, and a cell that had to move glides to its new place.
+    const zooming = map.zoom !== map.zoomTo;
+    if (zooming) {
+      map.zoom += (map.zoomTo - map.zoom) * 0.16;
+      if (Math.abs(map.zoomTo - map.zoom) < 0.004) map.zoom = map.zoomTo;
+      placeHive(); H.bg = null;
+    }
+    for (const n of nerds.values()) if (n.k) { const [x, y] = slotXY(n.k); n.x += (x - n.x) * 0.16; n.y += (y - n.y) * 0.16; }
     H.drawn = placeCells(e);
     if (!H.bg) drawBackground(cv);
     const c = cv.getContext('2d');
@@ -906,14 +1383,14 @@
     H.away = [];
     if (e === 0) {
       const m = [map.dpr * map.s, 0, 0, map.dpr * map.s, map.dpr * map.ox, map.dpr * map.oy];
-      for (const cell of H.cells) drawCell(c, m, cell, now, time);
+      for (const cell of H.cells) (cell.cx ? drawCodex : drawCell)(c, m, cell, now, time);
       // Foraging workers fly over every cell, so they are drawn after all of them.
       for (const [st2, w] of H.away) drawBee(c, m, st2, w.x, w.y, time, 0.62, w.dir, false, w.pollen);
       drawFlights(c, m, now, time);
     } else {
-      for (const d of H.drawn) drawCell(c, [map.dpr * d.s, 0, 0, map.dpr * d.s, map.dpr * d.px, map.dpr * d.py], { ...d.cell, x: 0, y: 0 }, now, time);
+      for (const d of H.drawn) (d.cell.cx ? drawCodex : drawCell)(c, [map.dpr * d.s, 0, 0, map.dpr * d.s, map.dpr * d.px, map.dpr * d.py], { ...d.cell, x: 0, y: 0 }, now, time);
     }
-    if (H.mt !== goal) { rafId = requestAnimationFrame(frame); return; }
+    if (H.mt !== goal || zooming) { rafId = requestAnimationFrame(frame); return; }
     // Frame budget: 30 a second while you use the widget or bees work or fly, focused or not; 15 when calm.
     const lively = H.cells.some((x) => x.key === 'busy' || x.subs.length) || H.flights.length;
     const fps = document.hasFocus() || H.hover || lively ? 30 : 15;
@@ -942,8 +1419,8 @@
     const k = cell ? cell.k : null;
     if (k !== H.hover) {
       H.hover = k;
-      e.target.style.cursor = cell && cell.pid ? 'pointer' : '';
-      e.target.title = cell ? cell.title : '';
+      e.target.style.cursor = cell && (cell.pid || cell.cx) ? 'pointer' : '';
+      e.target.title = cell ? (cell.cx ? codexTitle(cell) : cell.title) : '';
       wakeHive();
     }
   });
@@ -951,6 +1428,7 @@
   view.addEventListener('click', (e) => {
     if (e.target.id !== 'hivecv') return;
     const cell = cellUnder(e);
+    if (cell && cell.cx) { location.hash = '#queue'; return; }
     if (!cell || !cell.pid || !app) return;
     H.pressed = cell.k;
     setTimeout(() => { H.pressed = null; }, 160);
@@ -1111,7 +1589,8 @@
       const recent = (s) => ms(s.lastWrite) < 2 * 3600e3;
       const done = st.ready.filter(recent), idle = st.ready.filter((s) => !recent(s));
       const asks = st.asks.map((s) => sessionRow(st, s, { short: true }))
-        .concat(st.kitten.filter((k) => k.mood === 'question').map((k) => `<div class="row bad" data-key="bq-${esc(k.name + k.text)}">${k.proj ? av(k.proj.name, 'sm') : ''}<div class="row-main"><div class="row-top"><b>${esc(k.text.replace(/^Question:\s*/i, ''))}</b><span class="when">${esc(ago(k.time))}</span></div><div class="sub">Asking you · ${esc(k.name || 'kitten')}</div></div></div>`));
+        .concat(st.kitten.filter((k) => k.mood === 'question').map((k) => `<div class="row bad" data-key="bq-${esc(k.name + k.text)}">${k.proj ? av(k.proj.name, 'sm') : ''}<div class="row-main"><div class="row-top"><b>${esc(String(k.text || '').replace(/^Question:\s*/i, ''))}</b><span class="when">${esc(ago(k.time))}</span></div><div class="sub">Asking you · ${esc(k.name || 'kitten')}</div></div></div>`));
+      for (const n of jobsAsking(st)) asks.push(`<div class="row bad" data-key="b${esc(n.key)}"><div class="row-main"><div class="row-top"><b>${esc(n.title)}</b><span class="when">${esc(ago(n.when))}</span></div><div class="sub">${esc(n.sub)}</div></div></div>`);
       const col = (key, tone, title, rows, empty) => `<div class="bcol">${card('b-' + key, tone, title, rows.length || null, '', rowsOr(rows, empty))}</div>`;
       return `<div class="head"><h1>Your turn</h1><p>Anything waiting on you comes first.${app ? ' Click a session to bring its window to the front.' : ''}</p></div>
         <div class="kanban">
@@ -1166,16 +1645,22 @@
       if (!mailbox) return head + card('mail-none', '', 'Loading', null, '', '<div class="empty">Reading the mailbox.</div>');
       const iso = (t) => new Date(t).toISOString();
       const names = new Map(mailbox.peers.map((p) => [p.handle, p.name]));
-      const who = (h, n) => esc(n || names.get(h) || h);
+      const who = (h, n) => esc(n || names.get(h) || h || 'An agent');
+      // Older log lines can lack the sender's name: say where it worked instead.
+      const named = (h, n, e) => (h === 'someone' && !n ? `An agent in ${esc(e.project || 'an unknown folder')}` : who(h, n));
+      const sender = (e) => named(e.from, e.fromName, e);
       const peers = mailbox.peers.slice().sort((a, b) => (b.online - a.online) || (b.last - a.last)).map((p) => {
         const pairs = (p.pairs || []).map((h) => names.get(h) || h);
         return `<div class="row ${p.online ? 'ready' : ''}" data-key="mp-${esc(p.handle)}"><div class="row-main"><div class="row-top"><b>${esc(p.name)}</b>${tag(p.online ? 'ready' : 'plain', p.online ? 'online' : 'offline')}<span class="when">${esc(ago(iso(p.last)))}</span></div><div class="sub">${esc(p.client)} · ${p.project ? esc(p.project) : 'no workspace yet'} · <span class="mono-line">${esc(p.handle)}</span></div>${pairs.length ? `<div class="sub">paired with ${esc(pairs.join(', '))}</div>` : ''}</div></div>`;
       });
       const pending = new Set(mailbox.pending.map((m) => m.id));
-      const log = mailbox.log.map((e, i) => {
+      // A Codex that never named its folder says nothing useful.
+      const byId = new Map(mailbox.log.filter((e) => e.event === 'send' || e.event === 'research').map((e) => [e.id, e]));
+      const mailRef = (e) => { const m = byId.get(e.id); return m ? `the ${esc(m.kind.replace('_', ' '))} from ${sender(m)}` : 'an earlier message'; };
+      const log = mailbox.log.filter((e) => e.event !== 'register' || e.project).map((e, i) => {
         const when = `<span class="when">${esc(ago(iso(e.at)))}</span>`;
-        if (e.event === 'send') return `<div class="row ${pending.has(e.id) ? 'busy' : ''}" data-key="ml-${i}"><div class="row-main"><div class="row-top"><b>${who(e.from, e.fromName)} &rarr; ${who(e.to)}</b>${tag(e.kind === 'blocked' || e.kind === 'declined' ? 'bad' : e.kind === 'done' || e.kind === 'accepted' ? 'ready' : 'plain', e.kind.replace('_', ' '))}${pending.has(e.id) ? tag('busy', 'unread') : ''}${when}</div><div class="sub">${esc(e.project || '')} · thread ${esc(String(e.thread).slice(-6))}${e.replyTo ? ' · reply' : ''}</div><div class="said msg"><div class="msg-t">${esc(e.body)}</div></div></div></div>`;
-        const what = e.event === 'register' ? `${who(e.handle, e.name)} joined (${esc(e.client)}, ${esc(e.project)})` : e.event === 'ack' ? `${who(e.by)} read a message` : e.event === 'expired' ? `A message from ${who(e.from)} to ${who(e.to)} expired${e.acked ? '' : ' unread'}` : e.event === 'clear' ? 'Mailbox cleared' : esc(e.event);
+        if (e.event === 'send' || e.event === 'research') return `<div class="row ${pending.has(e.id) ? 'busy' : ''}" data-key="ml-${i}"><div class="row-main"><div class="row-top"><b>${sender(e)} &rarr; ${named(e.to, e.toName, e)}</b>${tag(e.kind === 'blocked' || e.kind === 'declined' || e.kind === 'failed' ? 'bad' : e.kind === 'done' || e.kind === 'accepted' || e.kind === 'report' ? 'ready' : 'plain', e.kind.replace('_', ' '))}${pending.has(e.id) ? tag('busy', 'unread') : ''}${when}</div><div class="sub">${e.project ? 'in ' + esc(e.project) : 'no project given'}${e.replyTo ? ' · answers ' + mailRef({ id: e.replyTo }) : ''}</div>${e.title ? `<div class="sub"><b>Why:</b> ${esc(e.title)}</div>` : ''}<div class="said msg"><div class="msg-t">${esc(e.body)}</div></div></div></div>`;
+        const what = e.event === 'register' ? `${who(e.handle, e.name)} opened in ${esc(e.project)} and joined the mailbox` : e.event === 'ack' ? `${who(e.by)} read ${mailRef(e)}` : e.event === 'expired' ? `A message from ${who(e.from)} to ${who(e.to)} expired${e.acked ? '' : ' unread'}` : e.event === 'clear' ? 'Mailbox cleared' : esc(e.event);
         return `<div class="sub mail-ev" data-key="ml-${i}">${what} · ${esc(ago(iso(e.at)))}</div>`;
       });
       return head + `<div class="grid-home"><div class="col">
@@ -1216,14 +1701,18 @@
     },
     queue(st) {
       const p = gateParts(st);
-      const head = `<div class="head"><h1>Orchestration queue</h1><p>Builds and tests from every agent, taking turns.</p></div>`;
-      if (!p) return head + card('none', '', 'The gate is starting', null, '', '<div class="empty">No queue data yet.</div>');
+      const cx = codexQueue(st);
+      const pick = (id, name, on, wait) => `<button class="lane-tab ${id}" data-lane="${id}" aria-pressed="${lane === id}"><b>${name}</b><span>${on} working · ${wait} waiting</span></button>`;
+      const head = `<div class="head"><h1>Orchestration queue</h1></div>${cx ? `<div class="lane-tabs" data-key="lane-tabs">${pick('claude', 'Claude', p ? p.g.jobs.length : 0, p ? p.g.waiting.length : 0)}${pick('codex', 'Codex', (st.codex.jobs || []).length, (st.codex.waiting || []).length)}</div>` : ''}`;
+      const lanes = (claude) => `<div class="lanes${cx ? ' two show-' + lane : ''}"><section class="lane claude" data-key="lane-claude"><div class="lane-h"><h2>Claude's queue</h2><p>Builds and tests from every agent, taking turns.</p></div>${claude}</section>${cx}</div>`;
+      if (!p) return head + lanes(card('none', '', 'The gate is starting', null, '', '<div class="empty">No queue data yet.</div>'));
       const howto = `<div class="rows mono-help">
         <div class="sub"><b>agentmon-run guide</b> · the rules, for any agent · <b>agentmon-run checkin</b> · say hello, get the news</div>
         <div class="sub"><b>agentmon-run -- &lt;command&gt;</b> · wait for a turn, then run it</div>
         <div class="sub"><b>agentmon-run hold --for 45m</b> · keep one slot for a series, then <b>agentmon-run release</b></div>
         <div class="sub"><b>agentmon-run batch -- "a" "b"</b> · several commands in one turn</div>
-        <div class="sub"><b>--exclusive</b> takes every slot · jobs that could collide take turns on their own</div></div>`;
+        <div class="sub"><b>--exclusive</b> stops everything · <b>--game-test</b> leaves room for one compile or unit test job</div>
+        <div class="sub">Jobs that could collide take turns on their own</div></div>`;
       const ago = (m) => (m < 5 ? 'just now' : m < 60 ? `${m} min ago` : `${Math.floor(m / 60)} h ago`);
       const seen = p.g.checkins || [];
       // Agents check in while they have work for the gate; 30 minutes without a check-in counts as idle.
@@ -1232,14 +1721,35 @@
         ? `<div class="sub"><b>${esc(c.session)}</b> · active · checked in ${ago(c.mins)}</div>`
         : `<div class="sub" style="opacity:.55"><b>${esc(c.session)}</b> · idle · last check-in ${ago(c.mins)}</div>`).join('')}</div>`
         : '<div class="empty">No agent has checked in today.</div>';
-      return head + `<div class="grid-home"><div class="col">
-          ${card('q-now', p.g.jobs.length ? 'busy' : '', 'Running now', p.g.jobs.length || null, '', p.gauges + p.now)}
-        </div><div class="col">
+      return head + lanes(`${card('q-now', p.g.jobs.length ? 'busy' : '', 'Working now', p.g.jobs.length || null, '', p.gauges + p.now)}
           ${card('q-next', p.g.waiting.length ? 'warn' : '', 'Up next', p.g.waiting.length || null, '', '<div class="hint">In turn order. Start times come from how long the same command took before.</div>' + p.next)}
-          ${card('q-agents', active ? 'busy' : '', 'Agents', active || null, '', agents)}
-        </div></div><div class="foot">${card('q-how', '', 'How agents join', null, '', howto)}</div>`;
+          ${card('q-agents', active ? 'busy' : '', 'Agents', active || null, '', agents)}`) + `<div class="foot">${card('q-how', '', 'How agents join', null, '', howto)}</div>`;
     },
   };
+
+  // Which queue a narrow window shows; a wide one shows both side by side.
+  let lane = 'claude';
+  // The jobs agents gave Codex. Nothing when the data comes from an older widget.
+  function codexQueue(st) {
+    const c = st.codex;
+    if (!c) return '';
+    const jobs = c.jobs || [], waiting = c.waiting || [], recent = c.recent || [];
+    const since = (t) => fmt((Date.now() - t) / 1000);
+    const row = (key, tone, x, when, tags) => `<div class="row ${tone}" data-key="${esc(key)}">${av(x.project || '?', 'sm')}<div class="row-main">
+        <div class="row-top"><b>${esc(x.session || x.project || 'An agent')}</b><span class="when">${esc(when)}</span></div>
+        ${x.title ? `<div class="sub">${esc(x.title)}</div>` : ''}${x.said || x.doing ? `<div class="doing"><b>Now:</b> ${esc(x.said || x.doing)}</div>` : ''}<div class="tags">${x.project ? tag('plain', x.project) : ''}${tags || ''}</div></div></div>`;
+    const work = (j) => tag('plain', j.kind === 'build' ? 'building' : 'research') + (j.steps ? tag('plain', j.steps === 1 ? '1 step' : j.steps + ' steps') : '') + (j.subs ? tag('busy', j.subs === 1 ? '1 helper' : j.subs + ' helpers') : '');
+    const gauge = (label, pct, text, warn) => `<div class="gauge ${warn ? 'warn' : ''}"><span class="label">${label}</span><div class="meter"><span style="width:${Math.min(100, Math.max(2, pct)).toFixed(0)}%"></span></div><span class="gv">${esc(text)}</span></div>`;
+    const resets = c.resets ? `<div class="sub">The week starts over ${esc(new Date(c.resets).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' }))}</div>` : '';
+    const gauges = `<div class="gauges">${gauge('Places', 100 * jobs.length / Math.max(1, c.places), `${jobs.length} of ${c.places} in use`, jobs.length >= c.places)}
+        ${c.used != null ? gauge('Week', c.used, Math.round(c.used) + '% used', c.used >= 90) + resets : ''}</div>`;
+    return `<section class="lane codex" data-key="lane-codex"><div class="lane-h"><h2>Codex's queue</h2><p>Jobs agents gave Codex. Codex windows you type in are not listed.</p></div>
+        ${card('cx-now', jobs.length ? 'busy' : '', 'Working now', jobs.length || null, '', gauges + rowsOr(jobs.map((j) => row('cj-' + j.pid, 'busy', j, since(j.started), work(j))), 'Codex has no jobs right now.'))}
+        ${card('cx-next', waiting.length ? 'warn' : '', 'Up next', waiting.length || null, '', rowsOr(waiting.map((w) => row('cw-' + w.pid, 'warn', w, 'waiting ' + since(w.created))), 'Nothing waiting.'))}
+        ${card('cx-recent', '', 'Recently finished', null, '', rowsOr(recent.map((r) => row('cr-' + r.at + r.session, r.ok ? '' : 'bad', r, ago(r.at),
+          tag(r.ok ? 'good' : 'bad', r.ok ? 'done' : 'failed') + tag('plain', 'took ' + fmt(r.seconds)))), 'No finished jobs yet.'))}
+      </section>`;
+  }
 
   // Every other agent on the machine (Claude runs without a window, other agent tools) and background jobs.
   function othersCard(st) {
@@ -1277,13 +1787,20 @@
   function queueEtas(g) {
     const now = Date.now();
     const free = [];
+    // Behind a running exclusive job or game test nothing starts before it ends, except jobs that may run beside the test.
+    let testLeft = 0;
     for (const j of g.jobs) {
       if (j.paused || !j.gated) continue;
-      if (j.kind === 'hold') free.push(j.expires ? Math.max(0, (j.expires - now) / 1000) : null);
-      else { const t = gateTypical(j); free.push(t == null ? null : Math.max(30, t - (now - j.started) / 1000)); }
+      const t = gateTypical(j);
+      const left = j.kind === 'hold' ? (j.expires ? Math.max(0, (j.expires - now) / 1000) : null) : t == null ? null : Math.max(30, t - (now - j.started) / 1000);
+      free.push(left);
+      if (j.exclusive || j.gameTest) testLeft = left || 0;
     }
-    while (free.length < Math.max(1, g.slots)) free.push(0);
+    while (free.length < Math.max(1, g.slots - (g.shortSlots || 0))) free.push(0);
+    for (let i = 0; i < free.length; i++) if (free[i] != null) free[i] = Math.max(free[i], testLeft);
+    const besideTest = g.jobs.some((j) => j.gameTest);
     return g.waiting.map((w) => {
+      if (besideTest && w.besideGame) return null;
       if (free.some((f) => f == null)) return null;
       free.sort((a, b) => a - b);
       const at = free[0];
@@ -1300,8 +1817,15 @@
     const on = (armed.get(act) || 0) > Date.now();
     return `<button class="qx${on ? ' armed' : ''}" data-act="${esc(act)}" title="${esc(label)} it (click twice)">${on ? 'Sure? ' + esc(label) : esc(label)}</button>`;
   }
+  // Moves waiting entry i to stand ahead of the entry now at `to` (past the last = the end of the line).
+  function qMoves(list, i, name) {
+    if (!app) return '';
+    const btn = (to, text, what) => `<button class="qx mv" data-act="${esc('move:' + list[i].id + ':' + (list[to] ? list[to].id : ''))}" title="${what}" aria-label="${what}: ${esc(name)}">${text}</button>`;
+    return (i ? btn(0, 'Next', 'Move to the front of the line') : '') + (i > 1 ? btn(i - 1, '↑', 'Move up') : '') + (i < list.length - 1 ? btn(i + 2, '↓', 'Move down') : '');
+  }
   function queueAction(b) {
     const act = b.dataset.act;
+    if (act.startsWith('move:')) { post(act); return; }
     if ((armed.get(act) || 0) > Date.now()) {
       armed.delete(act);
       b.disabled = true;
@@ -1324,19 +1848,21 @@
     const cpuTone = g.cpu >= g.maxCpu ? 'warn' : '';
     const memTone = g.freeGb < g.minFreeGb ? 'warn' : '';
     const gauge = (label, frac, text, tone) => `<div class="gauge ${tone}"><span class="label">${label}</span><div class="meter"><span style="width:${Math.min(100, Math.max(2, frac * 100)).toFixed(0)}%"></span></div><span class="gv">${esc(text)}</span></div>`;
+    // The status line the agent keeps under the same name says in plain words what it is doing.
+    const doing = (x) => { const k = x.session && st.kitten.find((l) => l.name === x.session); return k && k.text && !/^waiting:.*\b(queue|turn|slot)\b/i.test(k.text) ? `<div class="doing"><b>Now:</b> ${esc(k.text)}</div>` : ''; };
     const jobRow = (j) => {
       const secs = j.started ? (Date.now() - j.started) / 1000 : null;
       const hold = j.kind === 'hold';
       const act = j.gated ? qAct('cancel:' + j.id, hold ? 'Release' : 'Stop') : j.game ? '' : qAct('stop:' + j.pid, 'Stop');
       const what = hold ? `slot reserved for a series of commands${j.expires ? ' · ' + fmt((j.expires - Date.now()) / 1000) + ' left' : ''}` : j.gated ? j.cmd : j.exe;
       const tags = [hold ? tag('busy', 'reserved') : j.kind === 'batch' ? tag('good', 'batch') : j.gated ? tag('good', 'through the gate') : j.game ? tag('plain', 'game') : tag('warn', 'outside the gate'),
-        j.exclusive ? tag('bad', 'exclusive') : '', (j.locks || []).length ? tag('plain', 'lock: ' + j.locks.map((l) => l.split(/[\\/]/).pop()).join(', ')) : '',
+        j.exclusive ? tag('bad', 'exclusive') : j.gameTest ? tag('warn', 'game test') : '', (j.locks || []).length ? tag('plain', 'lock: ' + j.locks.map((l) => l.split(/[\\/]/).pop()).join(', ')) : '',
         j.paused ? tag('bad', 'paused by agentMon · ' + fmt((Date.now() - j.paused) / 1000)) : '',
         j.stalled ? tag('bad', 'stalled · almost no CPU for ' + fmt((Date.now() - j.stalled) / 1000 + 600)) : ''].join('');
       const pid = app && j.sid && byId.get(j.sid) ? byId.get(j.sid).pid : 0;
       return `<div class="row ${j.paused || j.stalled ? 'warn' : 'busy'}${pid ? ' focusable' : ''}" data-key="j-${j.pid}"${pid ? ` data-pid="${pid}" data-hint="${esc(proj(j))}"` : ''}>${proj(j) ? av(proj(j), 'sm') : '<span class="av sm neutral" aria-hidden="true">⚙</span>'}<div class="row-main">
         <div class="row-top"><b>${esc(who(j))}</b><span class="when">${secs != null ? esc(fmt(secs)) : ''}</span>${act}</div>
-        <div class="sub mono-line">${esc(what)}</div><div class="tags">${tags}</div></div></div>`;
+        ${doing(j)}<div class="sub mono-line">${esc(what)}</div><div class="tags">${tags}</div></div></div>`;
     };
     const etas = queueEtas(g);
     const waitRow = (w, i) => {
@@ -1344,11 +1870,11 @@
       const eta = etas[i];
       const when = eta == null ? (i ? `after ${i} ahead` : 'next') : eta < 45 ? 'starts any moment' : `starts in about ${fmt(eta)}`;
       const what = w.kind === 'hold' ? 'a slot for a series of commands' : w.cmd;
-      const tags = [w.kind === 'hold' ? tag('busy', 'hold') : w.kind === 'batch' ? tag('good', 'batch') : '', w.exclusive ? tag('bad', 'exclusive') : '',
+      const tags = [w.kind === 'hold' ? tag('busy', 'hold') : w.kind === 'batch' ? tag('good', 'batch') : '', w.exclusive ? tag('bad', 'exclusive') : w.gameTest ? tag('warn', 'game test') : '',
         (w.locks || []).length ? tag('plain', 'lock: ' + w.locks.map((l) => l.split(/[\\/]/).pop()).join(', ')) : '',
         w.afterGame ? tag('ready', g.gaming ? 'after the game · keeps its place' : 'after a game') : '', tag('plain', when)].join('');
       return `<div class="row warn${pid ? ' focusable' : ''}" data-key="w-${w.pid}"${pid ? ` data-pid="${pid}" data-hint="${esc(proj(w))}"` : ''}><span class="qpos">${i + 1}</span><div class="row-main">
-        <div class="row-top"><b>${esc(who(w))}</b><span class="when">waiting ${esc(fmt((Date.now() - w.created) / 1000))}</span>${qAct('cancel:' + w.id, 'Cancel')}</div>
+        <div class="row-top"><b>${esc(who(w))}</b><span class="when">waiting ${esc(fmt((Date.now() - w.created) / 1000))}</span>${qMoves(g.waiting, i, who(w))}${qAct('cancel:' + w.id, 'Cancel')}</div>
         <div class="sub mono-line">${esc(what)}</div><div class="tags">${tags}</div></div></div>`;
     };
     const gauges = `<div class="gauges">
@@ -1375,7 +1901,7 @@
       const ck = x.checks === 'fail' ? tag('bad', 'checks failing') : x.checks === 'running' ? tag('warn', 'checks running') : x.checks === 'pass' ? tag('good', 'checks pass') : '';
       return `<a class="row ${x.checks === 'fail' ? 'bad' : ''}" data-key="x-${esc(x.url)}" href="${esc(x.url)}" target="_blank" rel="noopener"><div class="row-main"><div class="row-top"><b>#${x.number} ${esc(x.title)}</b></div><div class="tags">${x.draft ? tag('plain', 'draft') : ''}${ck}${tag('plain', x.branch)}<span class="small muted">${esc(x.repo)}</span></div></div></a>`;
     });
-    const runs = p.runs.map((r) => `<a class="row ${r.result === 'fail' ? 'bad' : ''}" data-key="r-${esc(r.url)}" href="${esc(r.url)}" target="_blank" rel="noopener"><div class="row-main"><div class="row-top"><b>${esc(r.workflow)}</b>${tag(r.result === 'pass' ? 'good' : r.result === 'fail' ? 'bad' : 'warn', r.state.replace('_', ' '))}<span class="when">${esc(ago(r.created))}</span></div><div class="sub">Latest CI run · ${esc(r.repo)} on ${esc(r.branch)}</div></div></a>`);
+    const runs = p.runs.map((r) => `<a class="row ${r.result === 'fail' ? 'bad' : ''}" data-key="r-${esc(r.url)}" href="${esc(r.url)}" target="_blank" rel="noopener"><div class="row-main"><div class="row-top"><b>${esc(r.workflow)}</b>${tag(r.result === 'pass' ? 'good' : r.result === 'fail' ? 'bad' : 'warn', String(r.state || r.result || '').replace('_', ' '))}<span class="when">${esc(ago(r.created))}</span></div><div class="sub">Latest CI run · ${esc(r.repo)} on ${esc(r.branch)}</div></div></a>`);
     return prs.join('') + runs.join('');
   }
 
@@ -1510,11 +2036,11 @@
     for (const a of document.querySelectorAll('.item')) {
       if (a.dataset.view === v) { a.setAttribute('aria-current', 'page'); active = a; } else a.removeAttribute('aria-current');
     }
-    if (active) $('nav-glow').style.transform = `translate(${active.offsetLeft}px, ${active.offsetTop}px)`;
+    if (active) { const g = $('nav-glow'); g.style.width = active.offsetWidth + 'px'; g.style.transform = `translate(${active.offsetLeft}px, ${active.offsetTop}px)`; }
     const waiting = st.ready.length + st.asks.length;
     const cs = $('c-sessions');
     cs.hidden = !waiting; cs.textContent = waiting; cs.className = 'badge' + (st.asks.length ? ' bad' : '');
-    const cb = $('c-board'), turn = st.asks.length + st.kitten.filter((k) => k.mood === 'question').length;
+    const cb = $('c-board'), turn = st.asks.length + st.kitten.filter((k) => k.mood === 'question').length + jobsAsking(st).length;
     cb.hidden = !turn; cb.textContent = turn;
     const fails = st.needs.filter((n) => n.tone === 'bad' && n.url).length;
     const cp = $('c-prs');
@@ -1538,6 +2064,8 @@
   view.addEventListener('click', (e) => {
     const qx = e.target.closest('button.qx');
     if (qx) { e.stopPropagation(); queueAction(qx); return; }
+    const tab = e.target.closest('[data-lane]');
+    if (tab) { lane = tab.dataset.lane; render(false); return; }
     const pick = e.target.closest('.pick');
     if (pick) { ripple(pick, e); location.hash = '#projects/' + encodeURIComponent(pick.dataset.name); return; }
     if (e.target.closest('a')) return;
@@ -1597,7 +2125,10 @@
   window.agentMonMail = (m) => {
     mailbox = m; mailAt = Date.now();
     const b = $('c-mail');
-    if (b) { b.hidden = !m.pending.length; b.textContent = m.pending.length; }
+    // Only mail an open Claude session can still read: a Codex conversation that ended never opens its own.
+    const open = new Set(m.peers.filter((p) => p.online && p.client === 'claude').map((p) => p.handle));
+    const n = m.pending.filter((x) => open.has(x.to)).length;
+    if (b) { b.hidden = !n; b.textContent = n; }
     if (route().v === 'mail') render(true);
   };
   document.addEventListener('click', (e) => {
@@ -1671,13 +2202,13 @@
     dbtn.addEventListener('click', () => setDash(!dash));
     // Web dashboard push (orchestrate.hails.app): off until turned on; the PC is approved once on the site with a code.
     let webPush = window.AGENTMON_WEBPUSH || { push: false, state: 'off' };
-    const webPushHint = () => !webPush.push ? 'orchestrate.hails.app' : webPush.state === 'on' ? 'sending' : webPush.code ? 'approve code ' + webPush.code : webPush.note || 'connecting';
+    const webPushHint = () => !webPush.push ? 'orchestrate.hails.app' : webPush.state === 'on' ? webPush.note || 'sending' : webPush.code ? 'approve code ' + webPush.code : webPush.note || 'connecting';
     window.agentMonWebPush = (s) => {
       const was = webPush; webPush = s;
       if (s.push && s.code && s.code !== was.code) toast('Approve this PC on orchestrate.hails.app with code ' + s.code);
       else if (s.push !== was.push) toast(s.push ? 'Web dashboard on: connecting to orchestrate.hails.app' : 'Web dashboard off: nothing is sent');
     };
-    setInterval(() => { if (webPush.push && webPush.state !== 'on') post('webpush:?'); }, 15000);
+    setInterval(() => { if (webPush.push) post('webpush:?'); }, 15000);
     // The Mail badge: unread agent mail, checked every 30 s.
     post('mail');
     setInterval(() => post('mail'), 30000);

@@ -6,10 +6,16 @@
 //!   agentmon-run release                                  give this session's reserved slot back
 //!   agentmon-run status [--json]                          print the queue, with estimated start and end times
 //!   agentmon-run checkin [--session NAME]                 what this agent should know now (exclusive runs, its entries)
+//!   agentmon-run exclusive-now [--session NAME]           this agent's running game test compiles shaders after all: it
+//!                                                         counts as exclusive until it ends (exit 1: none runs)
 //!   agentmon-run guide                                    how agents use the gate
 //!
 //! OPTIONS: --session NAME   who this is (default: KITTEN_SESSION, else the folder name)
-//!          --exclusive      take every slot (only for tests that need a quiet machine or launch a game)
+//!          --exclusive      everything stops: take every slot (shader compiling, measurements)
+//!          --game-test      a quick game launch whose shaders are already made (run and batch): one compile or unit
+//!                           test job may run beside it, at Idle priority
+//!          --beside-game    this job may run beside a game test (opens no window or browser, uses no GPU or sound)
+//!          --takes 5m       how long you expect it to take (5m, 90s), used until the command has past runs
 //!          --lock NAME      never run at the same time as another job with this lock (repeatable). Every entry
 //!                           also locks what it could collide on: a cargo or MSBuild build its output folder,
 //!                           anything else its git repo and that repo's cargo output folder. --lock none: skip that
@@ -27,6 +33,16 @@
 //! (a queued entry taken out of the line, or a running one stopped): do not start it again on your own.
 #![allow(dead_code)]
 
+// Like the standard ones, but a closed output is no crash (whatever started this may be gone).
+macro_rules! println {
+    ($($t:tt)*) => {{ use std::io::Write as _; let _ = writeln!(std::io::stdout(), $($t)*); }};
+}
+macro_rules! eprintln {
+    ($($t:tt)*) => {{ use std::io::Write as _; let _ = writeln!(std::io::stderr(), $($t)*); }};
+}
+
+#[path = "../codex_queue.rs"]
+mod codex_queue;
 #[path = "../crash.rs"]
 mod crash;
 #[path = "../gate.rs"]
@@ -37,17 +53,17 @@ mod gpu;
 mod live;
 
 use std::collections::{HashMap, HashSet};
-use std::fs::OpenOptions;
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
 use gate::{Config, CpuMeter, Ticket};
 
 fn usage() -> ExitCode {
-    eprintln!("usage: agentmon-run [--session NAME] [--exclusive] [--lock NAME] [--after-game] [--wait-max MIN] -- <command> [args...]");
+    eprintln!("usage: agentmon-run [--session NAME] [--exclusive | --game-test] [--beside-game] [--takes 5m] [--lock NAME] [--after-game] [--wait-max MIN] -- <command> [args...]");
     eprintln!("       agentmon-run batch [OPTIONS] [--keep-going] -- \"<cmd>\" \"<cmd>\" ...");
     eprintln!("       agentmon-run hold [OPTIONS] [--for 30m]");
-    eprintln!("       agentmon-run release | status [--json] | checkin | guide");
+    eprintln!("       agentmon-run release | status [--json] | checkin | exclusive-now | guide");
+    eprintln!("       --exclusive stops everything (shader compiling, measurements); --game-test is a quick game launch, one compile or unit test job may run beside it");
     ExitCode::from(2)
 }
 
@@ -87,6 +103,10 @@ fn parse_duration(s: &str) -> Option<u64> {
 struct Opts {
     session: String,
     exclusive: bool,
+    game_test: bool,
+    beside_game: bool,
+    /// ms, 0 = not said.
+    expect: u64,
     locks: Vec<String>,
     wait_max: Option<Duration>,
     keep_going: bool,
@@ -207,6 +227,9 @@ fn still_mine(t: &Ticket) -> bool {
     if gate::take_cancel(&t.path) {
         return false;
     }
+    if !t.running && t.place != t.created {
+        gate::save_place(&t.path, t.place);
+    }
     gate::write_ticket(t);
     gate::log(&format!("{} was gone without a cancel from the widget; put back", gate::ticket_id(t)));
     true
@@ -226,6 +249,7 @@ fn wait_turn(ticket: &mut Ticket, opts: &Opts) -> Result<(), u8> {
     cpu.sample();
     let began = Instant::now();
     let (mut last_note, mut last_print) = (String::new(), Instant::now() - Duration::from_secs(60));
+    let mut clear_since: Option<Instant> = None;
     loop {
         std::thread::sleep(Duration::from_millis(1000));
         if !still_mine(ticket) {
@@ -234,18 +258,24 @@ fn wait_turn(ticket: &mut Ticket, opts: &Opts) -> Result<(), u8> {
         let load = cpu.sample();
         let m = gate::machine();
         let (procs, tickets) = snapshot();
+        gate::take_place(ticket, &tickets);
         let runners: HashSet<u32> = tickets.iter().map(|t| t.pid).collect();
         let paused: HashSet<u32> = gate::read_paused(&gate::paused_file()).into_keys().collect();
         let outs = gate::outsiders(&procs, &cfg, &runners);
-        let jobs = tickets.iter().filter(|t| t.running).count() + outs.iter().filter(|o| !paused.contains(&o.pid)).count();
+        // A test's own game, started through a launcher that ended, is no second job.
+        let outside = outs.iter().filter(|o| !paused.contains(&o.pid) && !(o.game && gate::gate_game(o.pid, &procs, &tickets, live::started_ms))).count();
+        let jobs = tickets.iter().filter(|t| t.running).count() + outside;
         // During a game, --after-game entries keep their place without holding up the line behind them.
         let game = gate::gaming_now();
         let running: Vec<&Ticket> = tickets.iter().filter(|t| t.running).collect();
         let now = gate::now_ms();
-        // A short job may use a free slot while an exclusive entry waits for the running ones to finish.
         let usual = gate::durations();
-        let fits = !ticket.exclusive && gate::fits_before(gate::usual_ms(ticket, &usual), gate::drain_end(&running, &usual, now), now);
-        let ahead = tickets.iter().filter(|t| !t.running && !gate::parked(t, game.is_some()) && (t.created, t.pid) < (ticket.created, ticket.pid) && gate::holds_up(t, ticket, &running, fits)).count();
+        let passes = gate::passes();
+        let ahead = gate::line_ahead(ticket, &tickets, game.is_some(), &usual, &passes, now);
+        // An exclusive entry or game test on a clear machine first lets those jobs start, but waits only seconds for them to do it.
+        let yields = jobs == 0 && gate::yields(ticket, &tickets, game.is_some(), &usual, &passes);
+        if yields { clear_since.get_or_insert_with(Instant::now); } else { clear_since = None; }
+        let yields = clear_since.is_some_and(|c| c.elapsed() < Duration::from_secs(10));
         if let Some(g) = game.as_deref().filter(|_| ticket.after_game) {
             let note = format!("waiting for {g} to end; keeps its place and takes the next free slot after the game");
             if note != last_note || last_print.elapsed() > Duration::from_secs(300) {
@@ -255,33 +285,55 @@ fn wait_turn(ticket: &mut Ticket, opts: &Opts) -> Result<(), u8> {
             }
             if opts.wait_max.is_some_and(|w| began.elapsed() > w) {
                 eprintln!("agentmon-run: gave up after waiting {} min", began.elapsed().as_secs() / 60);
-                let _ = std::fs::remove_file(&ticket.path);
+                gate::remove_ticket(&ticket.path);
                 return Err(3);
             }
             continue;
         }
-        if ahead == 0 && gate::admissible(ticket, &tickets, &cfg, &m, jobs, gate::last_admit(), now) {
-            // One admission at a time across all runners: a lock file only one of them can create.
-            let lock_path = gate::dir().join("gate-admit.lock");
-            if let Ok(meta) = std::fs::metadata(&lock_path) {
-                if meta.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|e| e > Duration::from_secs(15)) {
-                    let _ = std::fs::remove_file(&lock_path);
-                }
-            }
-            if OpenOptions::new().write(true).create_new(true).open(&lock_path).is_ok() {
+        let spare = gate::spare_place(ticket, &tickets, &cfg, &m, jobs, game.is_some(), &usual, &passes, now);
+        if (ahead == 0 || spare) && !yields && gate::admissible(ticket, &tickets, &cfg, &m, jobs, gate::last_admit(), now, &usual) {
+            // One admission at a time across all runners.
+            if let Some(lock) = gate::admit_lock() {
                 if !still_mine(ticket) {
-                    let _ = std::fs::remove_file(&lock_path);
                     return Err(CANCELED);
+                }
+                // Another entry may have started, or the user moved one, since the look above.
+                let (_, tickets) = snapshot();
+                gate::take_place(ticket, &tickets);
+                let jobs = tickets.iter().filter(|t| t.running).count() + outside;
+                let passes = gate::passes();
+                // A short job may use a free slot while an exclusive entry or game test waits for the running ones to finish.
+                let fits = gate::fits_ahead(ticket, &tickets, game.is_some(), &usual, now);
+                // Starting ahead of one any other way uses up one of the few passes it gives.
+                let past = if fits { None } else { gate::can_pass(ticket, &tickets, game.is_some(), &usual, &passes) };
+                let first = gate::line_ahead(ticket, &tickets, game.is_some(), &usual, &passes, now) == 0 || gate::spare_place(ticket, &tickets, &cfg, &m, jobs, game.is_some(), &usual, &passes, now);
+                if !first || !gate::admissible(ticket, &tickets, &cfg, &m, jobs, gate::last_admit(), now, &usual) {
+                    continue;
                 }
                 ticket.running = true;
                 ticket.started = now;
                 if ticket.kind == "hold" {
                     ticket.expires = now + opts.hold_for;
                 }
-                gate::write_ticket(ticket);
-                let _ = std::fs::write(gate::last_admit_file(), now.to_string());
-                let _ = std::fs::remove_file(&lock_path);
-                gate::log(&format!("started {} ({}{} \"{}\") after {} s in line", gate::ticket_id(ticket), ticket.kind, if ticket.exclusive { ", exclusive" } else { "" }, ticket.session, now.saturating_sub(ticket.created) / 1000));
+                // Not saved: the others would not see it running, so it does not start.
+                if !gate::write_ticket(ticket) {
+                    ticket.running = false;
+                    ticket.started = 0;
+                    if opts.wait_max.is_some_and(|w| began.elapsed() > w) {
+                        eprintln!("agentmon-run: gave up: could not save the entry");
+                        gate::remove_ticket(&ticket.path);
+                        return Err(3);
+                    }
+                    continue;
+                }
+                gate::drop_place(&ticket.path);
+                if let Some(x) = past {
+                    gate::add_pass(ticket, &tickets, game.is_some());
+                    gate::log(&format!("{} goes ahead of the {} by \"{}\"", gate::ticket_id(ticket), test_name(x), x.session));
+                }
+                gate::save_whole(&gate::last_admit_file(), now.to_string());
+                drop(lock);
+                gate::log(&format!("started {} ({}{} \"{}\") after {} s in line", gate::ticket_id(ticket), ticket.kind, if ticket.exclusive { ", exclusive" } else if ticket.game_test { ", game test" } else { "" }, ticket.session, now.saturating_sub(ticket.created) / 1000));
                 let kind = match ticket.kind.as_str() { "hold" => "gate.holds", "batch" => "gate.batches", _ => "gate.jobs" };
                 for (name, on) in [(kind, true), ("gate.jobs.exclusive", ticket.exclusive), ("gate.jobs.after_game", ticket.after_game)] {
                     if on {
@@ -290,7 +342,12 @@ fn wait_turn(ticket: &mut Ticket, opts: &Opts) -> Result<(), u8> {
                 }
                 gate::count("gate.wait_minutes", now.saturating_sub(ticket.created) / 1000);
                 if began.elapsed() > Duration::from_secs(2) {
-                    eprintln!("agentmon-run: slot free after {} s", began.elapsed().as_secs());
+                    use std::io::Write;
+                    if writeln!(std::io::stderr(), "agentmon-run: slot free after {} s", began.elapsed().as_secs()).is_err() {
+                        gate::log(&format!("{} did not start: what started it is gone", gate::ticket_id(ticket)));
+                        gate::remove_ticket(&ticket.path);
+                        return Err(3);
+                    }
                 }
                 return Ok(());
             }
@@ -298,38 +355,63 @@ fn wait_turn(ticket: &mut Ticket, opts: &Opts) -> Result<(), u8> {
         }
         let why = if let Some(x) = tickets.iter().find(|t| t.running && t.exclusive) {
             format!("\"{}\" runs exclusive (has run {} min)", x.session, now.saturating_sub(x.started) / 60_000)
+        } else if let Some(g) = running.iter().find(|t| t.game_test) {
+            let why = if !gate::companion(ticket, g) {
+                "only one job that is a plain compile or unit test (or has --beside-game) may run beside it".to_string()
+            } else if jobs > 1 {
+                "another job already runs beside it".to_string()
+            } else {
+                format!("the shortest suitable job goes beside it first, once enough memory is free (now {:.1} GB)", m.free_gb)
+            };
+            format!("\"{}\" runs a game test (has run {} min): {why}", g.session, now.saturating_sub(g.started) / 60_000)
         } else if ticket.exclusive && jobs > 0 {
             format!("waiting for the machine to clear ({jobs} running)")
         } else if let Some((t, l)) = tickets.iter().filter(|t| t.running).find_map(|t| t.locks.iter().find(|l| ticket.locks.contains(l)).map(|l| (t, l))) {
             format!("\"{}\" is using {}", t.session, l.strip_prefix("out:").map(|o| format!("the build folder {o}")).unwrap_or_else(|| l.clone()))
+        } else if ticket.game_test && jobs > 0 {
+            format!("a game test starts alone, or beside one compile or unit test job with {:.0} GB free ({jobs} running, now {:.1} GB)", cfg.min_free_gb + gate::GAME_GB, m.free_gb)
         } else {
             format!("{jobs} heavy job{} running, CPU {load:.0}%, {:.1} GB free", if jobs == 1 { "" } else { "s" }, m.free_gb)
         };
         let mut note = if ahead > 0 { format!("waiting for a slot: {} in line; {why}", ordinal(ahead + 1)) } else { format!("waiting for a slot: next in line; {why}") };
-        let plan = gate::forecast(&tickets, gate::slots(&cfg, &m), &gate::durations(), game.is_some(), now);
+        let plan = gate::forecast(&tickets, (gate::slots(&cfg, &m), cfg.short_slots), &usual, game.is_some(), &passes, now);
         if let Some((Some(s), _)) = plan.get(&ticket.path) {
             note += &format!("; starts in {} (estimate from past runs)", about(s.saturating_sub(now)));
         }
-        // Heads-up: an exclusive run is next; only jobs that finish before the machine drains start before it.
+        if ticket.kind != "hold" && gate::usual_ms(ticket, &usual).is_none() {
+            note += "; the gate does not know how long this takes: with --takes 2m a short job can start sooner";
+        }
+        // Heads-up: an exclusive run or a game test is next; only a few short jobs start before it.
         let mut line: Vec<&Ticket> = tickets.iter().filter(|t| !t.running && !gate::parked(t, game.is_some())).collect();
-        line.sort_by_key(|t| (t.created, t.pid));
-        if let Some(x) = line.first().filter(|x| x.exclusive && x.path != ticket.path) {
+        line.sort_by_key(|t| gate::order(t));
+        if let Some(x) = line.first().filter(|x| gate::is_test(x) && x.path != ticket.path) {
             let took = plan.get(&x.path).and_then(|p| Some(p.1? - p.0?)).map(|d| format!(", usually {}", about(d))).unwrap_or_default();
-            note += &format!("; an exclusive run by \"{}\" is next and takes every slot{took}", x.session);
+            let takes = if x.exclusive { "takes every slot" } else { "leaves room for one compile or unit test job" };
+            note += &format!("; the {} by \"{}\" is next and {takes}{took}; up to {} short jobs go before it", test_name(x), x.session, gate::PASSES);
         }
         // Reprint when the reason changes, not when only the numbers in it move.
         let key: String = note.chars().filter(|c| !c.is_ascii_digit() && *c != '.').collect();
         if key != last_note || last_print.elapsed() > Duration::from_secs(60) {
-            eprintln!("agentmon-run: {note}");
+            use std::io::Write;
+            // Nobody reads this any more: the shell or agent that queued it is gone, so it leaves the line.
+            if writeln!(std::io::stderr(), "agentmon-run: {note}").is_err() {
+                gate::log(&format!("{} left the line: what started it is gone", gate::ticket_id(ticket)));
+                gate::remove_ticket(&ticket.path);
+                return Err(3);
+            }
             last_note = key;
             last_print = Instant::now();
         }
         if opts.wait_max.is_some_and(|w| began.elapsed() > w) {
             eprintln!("agentmon-run: gave up after waiting {} min", began.elapsed().as_secs() / 60);
-            let _ = std::fs::remove_file(&ticket.path);
+            gate::remove_ticket(&ticket.path);
             return Err(3);
         }
     }
+}
+
+fn test_name(t: &Ticket) -> &'static str {
+    if t.exclusive { "exclusive run" } else { "game test" }
 }
 
 /// "about 12 min", "under a minute".
@@ -345,16 +427,31 @@ agentMon build gate: how agents use it (agentmon-run guide prints this; it alway
 
 - Every heavy command goes through the gate: agentmon-run --session \"<your kitten session name>\" -- <command>.
   It waits its turn, runs the command, and passes its exit code through. Never start heavy work beside it.
-- Slots: up to N jobs run at once (gate.json maxSlots; agentmon-run status shows the queue). While two or more
-  share the machine they all drop to Low priority; the one left gets its own priority back.
+- Slots: up to N jobs run at once (gate.json maxSlots; agentmon-run status shows the queue), plus shortSlots more for
+  jobs known to take 3 min or less; those go past longer jobs that wait for a slot. While two or more
+  share the machine they all drop to Low priority; the one left gets its own priority back. An exclusive run or a game
+  test keeps its own priority; only what runs beside it drops.
 - Collisions are handled for you: every entry locks what it could collide on (a cargo or MSBuild build its
   output folder, anything else its git repo and that repo's cargo output folder). Builds into different folders
   run side by side. For parallel builds of one repo, give each its own output folder (a worktree, --target-dir).
   --lock NAME adds a shared resource (a device, a port, a test database); --lock none only for a job that is
   safe beside anything.
-- --exclusive takes every slot: it waits for an empty machine and nothing starts beside it (while it waits, only jobs
-  known to finish before the running ones may use a free slot). Only for a test that
-  needs a quiet machine (timing, benchmarks) or that launches a game. Never just because it seems safer.
+- Two kinds of test runs. Pick by what the test does to the machine, never just because one seems safer:
+  --exclusive: everything stops. It waits for an empty machine and nothing starts beside it. For compiling shaders and
+  for measurements (timing, benchmarks).
+  --game-test: a quick game launch whose shaders are already made. One other job may run beside it at Idle priority: a
+  plain compile or unit test (cargo build / check / clippy / test, go build / vet / test, gradle assemble / compile /
+  unit tests, tsc, msbuild, cmake --build, ninja), the shortest one first. It needs memory free for the game. For run
+  and batch, not hold.
+  Up to two short jobs queued behind either go first (3 min or less, none that shares its lock), plus any known to
+  finish before it could start.
+- agentmon-run exclusive-now --session NAME: your running game test started compiling shaders after all. Nothing new
+  starts until it ends; a job already beside it stays, at Idle priority.
+- --beside-game: your job is no plain compile (a script, a batch, a project's own build tool) but may run beside a game
+  test. Only when it opens no window or browser and uses no GPU or sound.
+- --takes 5m (or 90s): how long you expect a command to take. Say it for a command the gate has not seen: short jobs go
+  first beside a game test and past a waiting test. Past runs replace it (without either, runs of the same script or
+  the same build tool in that repo count); far too low a number is reported.
 - --after-game: work that must not run while the user plays; it keeps its place and goes when the game ends.
 - Holds, for a series that must not be split: agentmon-run hold --session NAME --for 45m, run the steps with
   the same --session, then agentmon-run release --session NAME. Always release.
@@ -368,7 +465,8 @@ agentMon build gate: how agents use it (agentmon-run guide prints this; it alway
   queue behind it. Do not wrap a script in agentmon-run when it already queues its own steps.
 - Plan with the queue: agentmon-run status (or status --json) shows each entry, its locks, and when it should
   start and end, estimated from past runs of the same command. A waiting entry prints why it waits, its
-  estimated start, and a heads-up when an exclusive run is next.
+  estimated start, and a heads-up when an exclusive run or a game test is next.
+- Only the user changes the order of the line, from the agentMon widget; there is no command for it.
 - Exit 4 = the user canceled or stopped the entry from the agentMon widget: do not start it again on your own;
   tell the user. Exit 3 = gave up (--wait-max).
 ";
@@ -429,7 +527,7 @@ fn main() -> ExitCode {
     crash::install("agentmon-run");
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let mode = match args.first().map(String::as_str) {
-        Some("hold" | "release" | "batch" | "status" | "guide" | "checkin") => args.remove(0),
+        Some("hold" | "release" | "batch" | "status" | "guide" | "checkin" | "exclusive-now") => args.remove(0),
         _ => "run".to_string(),
     };
     let split = args.iter().position(|a| a == "--");
@@ -438,7 +536,7 @@ fn main() -> ExitCode {
         None => (args.clone(), Vec::new()),
     };
     let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
-    let mut o = Opts { session: std::env::var("KITTEN_SESSION").unwrap_or_default(), exclusive: false, locks: Vec::new(), wait_max: None, keep_going: false, hold_for: 30 * 60_000, after_game: false };
+    let mut o = Opts { session: std::env::var("KITTEN_SESSION").unwrap_or_default(), exclusive: false, game_test: false, beside_game: false, expect: 0, locks: Vec::new(), wait_max: None, keep_going: false, hold_for: 30 * 60_000, after_game: false };
     let (mut no_auto, mut as_json) = (false, false);
     let mut i = 0;
     while i < opt_args.len() {
@@ -455,13 +553,28 @@ fn main() -> ExitCode {
             }
             ("--wait-max", Some(v)) => { o.wait_max = v.parse::<u64>().ok().map(|m| Duration::from_secs(m * 60)); i += 1; }
             ("--for", Some(v)) => { o.hold_for = parse_duration(&v).unwrap_or(30 * 60_000).clamp(60_000, 8 * 3_600_000); i += 1; }
+            ("--takes", Some(v)) => {
+                let Some(ms) = parse_duration(&v).filter(|ms| *ms > 0) else { return usage() };
+                o.expect = ms.min(4 * 3_600_000);
+                i += 1;
+            }
             ("--exclusive", _) => o.exclusive = true,
+            ("--game-test", _) => o.game_test = true,
+            ("--beside-game", _) => o.beside_game = true,
             ("--after-game", _) => o.after_game = true,
             ("--keep-going", _) => o.keep_going = true,
             ("--json", _) => as_json = true,
             _ => return usage(),
         }
         i += 1;
+    }
+    if o.game_test && o.exclusive {
+        eprintln!("agentmon-run: --exclusive or --game-test, not both");
+        return usage();
+    }
+    if mode == "hold" && (o.game_test || o.beside_game) {
+        eprintln!("agentmon-run: --game-test and --beside-game are for one command or a batch, not for a hold");
+        return usage();
     }
     // Every entry locks what it could collide on, unless `--lock none` says it is safe beside anything.
     if !no_auto && matches!(mode.as_str(), "run" | "batch" | "hold") {
@@ -482,7 +595,7 @@ fn main() -> ExitCode {
 
     match mode.as_str() {
         "guide" => {
-            print!("{GUIDE}");
+            println!("{}", GUIDE.trim_end());
             return ExitCode::SUCCESS;
         }
         "checkin" => {
@@ -498,17 +611,17 @@ fn main() -> ExitCode {
             gate::count("gate.checkins", 1);
             let first = !seen.contains_key(&o.session);
             seen.insert(o.session.clone(), now.into());
-            let _ = std::fs::write(&path, serde_json::Value::Object(seen).to_string());
+            gate::save_whole(&path, serde_json::Value::Object(seen).to_string());
 
             let cfg = Config::load();
             let slots = gate::slots(&cfg, &gate::machine());
             let game = gate::gaming_now();
-            let plan = gate::forecast(&tickets, slots, &gate::durations(), game.is_some(), now);
+            let plan = gate::forecast(&tickets, (slots, cfg.short_slots), &gate::durations(), game.is_some(), &gate::passes(), now);
             let running: Vec<&Ticket> = tickets.iter().filter(|t| t.running).collect();
             let mut line: Vec<&Ticket> = tickets.iter().filter(|t| !t.running).collect();
-            line.sort_by_key(|t| (t.created, t.pid));
+            line.sort_by_key(|t| gate::order(t));
             let ends = |t: &Ticket| plan.get(&t.path).and_then(|p| p.1).map(|e| format!(", ends in {}", about(e.saturating_sub(now)))).unwrap_or_default();
-            println!("agentMon gate check-in for \"{}\": {} of {slots} slots in use, {} waiting{}.", o.session, running.len(), line.len(),
+            println!("agentMon gate check-in for \"{}\": {} of {} slots in use, {} waiting{}.", o.session, running.len(), slots + cfg.short_slots, line.len(),
                 game.as_deref().map(|g| format!("; game mode ({g} is running): jobs run at Low priority")).unwrap_or_default());
             if first {
                 println!("- First check-in today: read the rules with `agentmon-run guide`.");
@@ -516,10 +629,15 @@ fn main() -> ExitCode {
             if let Some(x) = running.iter().find(|t| t.exclusive) {
                 println!("- \"{}\" runs exclusive (has run {} min{}): nothing else starts until it ends.", x.session, now.saturating_sub(x.started) / 60_000, ends(x));
             }
-            if let Some(x) = line.iter().find(|t| !gate::parked(t, game.is_some())).filter(|t| t.exclusive) {
-                let took = plan.get(&x.path).and_then(|p| Some(p.1? - p.0?)).map(|d| format!(", usually {}", about(d))).unwrap_or_default();
-                println!("- Next in line is an exclusive run by \"{}\"{took}: once it starts, nothing else runs until it ends.", x.session);
+            if let Some(x) = running.iter().find(|t| t.game_test) {
+                println!("- \"{}\" runs a game test (has run {} min{}): one compile or unit test job (or one with --beside-game) may run beside it, the shortest first.", x.session, now.saturating_sub(x.started) / 60_000, ends(x));
             }
+            if let Some(x) = line.iter().find(|t| !gate::parked(t, game.is_some())).filter(|t| gate::is_test(t)) {
+                let took = plan.get(&x.path).and_then(|p| Some(p.1? - p.0?)).map(|d| format!(", usually {}", about(d))).unwrap_or_default();
+                let then = if x.exclusive { "nothing else runs until it ends" } else { "one compile or unit test job may run beside it" };
+                println!("- Next in line is the {} by \"{}\"{took}: once it starts, {then}.", test_name(x), x.session);
+            }
+            println!("- Tests: --exclusive stops everything (shader compiling, measurements); --game-test is for a quick game launch. Add --takes 5m to a command the gate has not seen.");
             let mine: Vec<&Ticket> = tickets.iter().filter(|t| t.session == o.session).collect();
             for t in &mine {
                 let (s, _) = plan.get(&t.path).copied().unwrap_or((None, None));
@@ -532,7 +650,7 @@ fn main() -> ExitCode {
             if waiting_mine > 2 {
                 println!("- You have {waiting_mine} entries waiting; keep it to one per sub-agent or task, two at most.");
             }
-            if running.len() < slots && !running.iter().any(|t| t.exclusive) && line.is_empty() {
+            if running.len() < slots && !running.iter().any(|t| gate::is_test(t)) && line.is_empty() {
                 println!("- The queue is clear: a new entry starts right away (unless it shares a lock with a running job).");
             }
             return ExitCode::SUCCESS;
@@ -543,22 +661,23 @@ fn main() -> ExitCode {
             let slots = gate::slots(&cfg, &m);
             let game = gate::gaming_now();
             let now = gate::now_ms();
-            let plan = gate::forecast(&tickets, slots, &gate::durations(), game.is_some(), now);
+            let plan = gate::forecast(&tickets, (slots, cfg.short_slots), &gate::durations(), game.is_some(), &gate::passes(), now);
             let mut list: Vec<&Ticket> = tickets.iter().collect();
-            list.sort_by_key(|t| (!t.running, t.created, t.pid));
+            list.sort_by_key(|t| (!t.running, gate::order(t)));
             if as_json {
                 let secs = |ms: Option<u64>| ms.map(|v| (v.saturating_sub(now) / 1000) as i64);
                 let entries: Vec<serde_json::Value> = list.iter().map(|t| {
                     let (s, e) = plan.get(&t.path).copied().unwrap_or((None, None));
                     serde_json::json!({
                         "id": gate::ticket_id(t), "session": t.session, "kind": t.kind, "state": if t.running { "running" } else { "waiting" },
-                        "cmd": t.cmd, "exclusive": t.exclusive, "afterGame": t.after_game, "locks": t.locks, "stalled": t.stalled != 0,
+                        "cmd": t.cmd, "exclusive": t.exclusive, "gameTest": t.game_test, "besideGame": gate::suitable(t), "expectSecs": if t.expect > 0 { Some(t.expect / 1000) } else { None },
+                        "afterGame": t.after_game, "locks": t.locks, "stalled": t.stalled != 0,
                         "waitedSecs": (if t.running { t.started } else { now }).saturating_sub(t.created) / 1000,
                         "runningSecs": if t.running { Some(now.saturating_sub(t.started) / 1000) } else { None },
                         "startsInSecs": if t.running { None } else { secs(s) }, "endsInSecs": secs(e),
                     })
                 }).collect();
-                println!("{}", serde_json::json!({ "slots": slots, "gaming": game, "entries": entries }));
+                println!("{}", serde_json::json!({ "slots": slots + cfg.short_slots, "shortSlots": cfg.short_slots, "gaming": game, "entries": entries }));
                 return ExitCode::SUCCESS;
             }
             if list.is_empty() {
@@ -572,16 +691,40 @@ fn main() -> ExitCode {
                     (false, Some(s), _) => format!("starts in {}", about(s.saturating_sub(now))),
                     _ => String::new(),
                 };
-                let extra = [if t.stalled != 0 { "STALLED: almost no CPU for 10+ min" } else { "" }, if t.exclusive { "exclusive" } else { "" }, if t.locks.is_empty() { "" } else { "locked" }, if t.after_game { "after game" } else { "" }, when.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(", ");
+                let extra = [if t.stalled != 0 { "STALLED: almost no CPU for 10+ min" } else { "" }, if t.exclusive { "exclusive" } else if t.game_test { "game test" } else { "" }, if t.beside_game { "beside a game test" } else { "" }, if t.locks.is_empty() { "" } else { "locked" }, if t.after_game { "after game" } else { "" }, when.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(", ");
                 println!("{state:8} {:6} {:24} {}{}", t.kind, t.session, t.cmd, if extra.is_empty() { String::new() } else { format!("  ({extra})") });
             }
+            return ExitCode::SUCCESS;
+        }
+        "exclusive-now" => {
+            // The job this runs inside, else the caller's by name (the folder name is no name: other agents share it).
+            let test = |t: &&Ticket| t.running && t.kind != "hold" && gate::is_test(t);
+            let mine = gate::nested_in(me, &procs, &tickets).filter(test).or_else(|| tickets.iter().filter(test).find(|t| named && t.session == o.session));
+            let Some(t) = mine else {
+                eprintln!("agentmon-run: no running game test of yours{}", if named { format!(" (\"{}\")", o.session) } else { "; pass --session \"<the name it runs under>\"".into() });
+                return ExitCode::from(1);
+            };
+            if t.exclusive {
+                eprintln!("agentmon-run: \"{}\" already counts as exclusive", t.session);
+                return ExitCode::SUCCESS;
+            }
+            if !gate::go_exclusive(&t.path) {
+                eprintln!("agentmon-run: could not save that; try again");
+                return ExitCode::from(1);
+            }
+            gate::log(&format!("{} (\"{}\") counts as exclusive from now on", gate::ticket_id(t), t.session));
+            eprintln!("agentmon-run: \"{}\" counts as exclusive now: nothing new starts until it ends", t.session);
             return ExitCode::SUCCESS;
         }
         "release" => {
             // With a name: only that agent's hold. Without one: every hold of this Claude session, as before.
             let mine: Vec<&Ticket> = tickets.iter().filter(|t| if named { gate::hold_covers(t, owner, &o.session) } else { t.kind == "hold" && t.pid == owner }).collect();
             for t in &mine {
-                let _ = std::fs::remove_file(&t.path);
+                // One still in line has a runner that would put its ticket back.
+                if !t.running {
+                    gate::terminate(&[t.waiter]);
+                }
+                gate::remove_ticket(&t.path);
                 let held = if t.running { format!(" after {} s held", gate::now_ms().saturating_sub(t.started) / 1000) } else { String::new() };
                 gate::log(&format!("removed {}: released by its agent{held}", gate::ticket_id(t)));
             }
@@ -607,6 +750,9 @@ fn main() -> ExitCode {
             eprintln!("agentmon-run: another agent of this Claude session holds a slot (\"{}\"); waiting for a turn. If that hold is yours, pass --session \"{}\"", h.session, h.session);
         }
     }
+    if o.exclusive && held.is_none() {
+        eprintln!("agentmon-run: --exclusive stops everything (for shader compiling or measurements); a quick game test belongs in --game-test");
+    }
     if mode == "hold" {
         if let Some(h) = held {
             // Holding already: extend it.
@@ -619,7 +765,7 @@ fn main() -> ExitCode {
         let created = gate::now_ms();
         let mut t = Ticket {
             path: gate::queue_dir().join(format!("{created}-{owner}-hold.json")),
-            pid: owner, created, session: o.session.clone(), cwd, cmd: "(reserved for a series of commands)".into(),
+            pid: owner, created, place: created, session: o.session.clone(), cwd, cmd: "(reserved for a series of commands)".into(),
             kind: "hold".into(), exclusive: o.exclusive, locks: o.locks.clone(), waiter: me, after_game: o.after_game, ..Default::default()
         };
         gate::write_ticket(&t);
@@ -640,8 +786,9 @@ fn main() -> ExitCode {
         let created = gate::now_ms();
         let mut t = Ticket {
             path: gate::queue_dir().join(format!("{created}-{me}.json")),
-            pid: me, created, session: o.session.clone(), cwd, cmd: cmd.join(" "),
-            kind: mode.clone(), exclusive: o.exclusive, locks: o.locks.clone(), waiter: me, after_game: o.after_game, ..Default::default()
+            pid: me, created, place: created, session: o.session.clone(), cwd, cmd: cmd.join(" "),
+            kind: mode.clone(), exclusive: o.exclusive, game_test: o.game_test, beside_game: o.beside_game, expect: o.expect, locks: o.locks.clone(), waiter: me,
+            after_game: o.after_game, ..Default::default()
         };
         gate::write_ticket(&t);
         match wait_turn(&mut t, &o) {
@@ -650,8 +797,8 @@ fn main() -> ExitCode {
             Ok(()) => {}
         }
         ticket = Some(t);
-    } else if o.exclusive || !o.locks.is_empty() {
-        eprintln!("agentmon-run: inside a held slot or a running gate job (its own exclusive / lock settings do not apply)");
+    } else if o.exclusive || o.game_test || !o.locks.is_empty() {
+        eprintln!("agentmon-run: inside a held slot or a running gate job (its own exclusive / game test / lock settings do not apply)");
     }
 
     // While it runs, a gone ticket means the user stopped it from the widget (which ended the command's processes).
@@ -683,11 +830,16 @@ fn main() -> ExitCode {
         return canceled();
     }
     if let Some(t) = ticket {
-        let _ = std::fs::remove_file(&t.path);
+        gate::remove_ticket(&t.path);
         let secs = gate::now_ms().saturating_sub(t.started) / 1000;
         gate::log(&format!("finished {}: exit {code} after {secs} s", gate::ticket_id(&t)));
+        if gate::overran(t.expect, secs * 1000) {
+            let said = format!("took {secs} s, --takes said {} s", t.expect / 1000);
+            eprintln!("agentmon-run: this job {said}; others plan by that number, so give a closer one next time");
+            gate::log(&format!("{} (\"{}\") {said}", gate::ticket_id(&t), t.session));
+        }
         if code == 0 {
-            gate::record_duration(&t.cmd, secs);
+            gate::record_duration(&t, secs);
         } else {
             gate::count("gate.jobs.failed", 1);
         }

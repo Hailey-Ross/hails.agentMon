@@ -53,6 +53,11 @@ fn read(path: &PathBuf) -> Option<Value> {
     fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok())
 }
 
+/// The finished records in a folder: a `.tmp<pid>` file is still being written and is not one yet.
+fn records(d: PathBuf) -> impl Iterator<Item = PathBuf> {
+    fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json"))
+}
+
 pub fn audit(event: &str, mut v: Value) {
     let d = dir();
     let _ = fs::create_dir_all(&d);
@@ -63,7 +68,7 @@ pub fn audit(event: &str, mut v: Value) {
     v["event"] = json!(event);
     v["at"] = json!(now());
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(log) {
-        let _ = writeln!(f, "{v}");
+        let _ = f.write_all(format!("{v}\n").as_bytes());
     }
 }
 
@@ -93,14 +98,30 @@ pub fn save_peer(me: &Me) -> Result<(), String> {
     }
     // A Claude session has one handle: one saved under the same process earlier (a resumed session first starts
     // with a fresh id and name, then switches to the resumed one) is the same agent, so it goes.
+    // Mail already sent to the old handle follows the session to its real one.
     if me.client == "claude" {
-        for e in fs::read_dir(peers_dir()).into_iter().flatten().flatten() {
-            if e.path() != path && read(&e.path()).is_some_and(|v| v["client"] == "claude" && v["anchor"].as_u64() == Some(me.anchor as u64) && v["anchorStarted"].as_u64() == Some(me.anchor_started)) {
-                let _ = fs::remove_file(e.path());
+        for p in records(peers_dir()) {
+            let Some(v) = read(&p) else { continue };
+            if p != path && v["client"] == "claude" && v["anchor"].as_u64() == Some(me.anchor as u64) && v["anchorStarted"].as_u64() == Some(me.anchor_started) {
+                if let Some(old) = v["handle"].as_str() {
+                    readdress(old, &me.handle);
+                }
+                let _ = fs::remove_file(p);
             }
         }
     }
     Ok(())
+}
+
+fn readdress(old: &str, new: &str) {
+    for (p, mut m) in messages() {
+        if m["to"] == old && m["acked"].is_null() {
+            m["to"] = json!(new);
+            if write_whole(&p, &m).is_ok() {
+                audit("readdressed", json!({ "id": m["id"], "from": old, "to": new }));
+            }
+        }
+    }
 }
 
 /// A stored peer, if `handle` belongs to the same anchor process (so a session cannot speak as another).
@@ -122,11 +143,8 @@ pub fn related(a: &str, b: &str) -> bool {
 /// peers working in the same folder). `alive(anchor, started)` says whether its process still runs.
 pub fn peers(alive: impl Fn(u32, u64) -> bool) -> Vec<Value> {
     let cutoff = now().saturating_sub(EXPIRES_MS);
-    let raw: Vec<Value> = fs::read_dir(peers_dir())
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| read(&e.path()))
+    let raw: Vec<Value> = records(peers_dir())
+        .filter_map(|p| read(&p))
         .filter(|v| v["last"].as_u64().unwrap_or(0) >= cutoff)
         .collect();
     let mut out: Vec<Value> = raw
@@ -159,9 +177,30 @@ fn is_project_address(to: &str) -> bool {
     to.split_once('@').is_some_and(|(c, p)| matches!(c.to_lowercase().as_str(), "claude" | "codex") && !p.is_empty())
 }
 
-/// Messages to `me`: its own handle, or its project address.
+/// Messages to `me`: its own handle, or its project address in the same folder (two projects can share a name).
 fn for_me(m: &Value, me: &Me) -> bool {
-    m["to"] == me.handle.as_str() || project_address(&me.client, &me.project).is_some_and(|a| m["to"] == a.as_str())
+    m["to"] == me.handle.as_str()
+        || (project_address(&me.client, &me.project).is_some_and(|a| m["to"] == a.as_str()) && m["toCwd"].as_str().is_none_or(|c| related(c, &me.cwd)))
+}
+
+/// The folder a project address means: the sender's own when it is that project, else the one folder by that
+/// name agents have worked in (None when none is known, refused when several are).
+fn project_folder(me: &Me, project: &str) -> Result<Option<String>, String> {
+    if me.project.eq_ignore_ascii_case(project) && !me.cwd.is_empty() {
+        return Ok(Some(me.cwd.clone()));
+    }
+    let mut seen: Vec<String> = Vec::new();
+    for v in records(peers_dir()).filter_map(|p| read(&p)) {
+        let cwd = v["cwd"].as_str().unwrap_or("");
+        if v["project"].as_str().is_some_and(|p| p.eq_ignore_ascii_case(project)) && !cwd.is_empty() && !seen.iter().any(|s| related(s, cwd)) {
+            seen.push(cwd.to_string());
+        }
+    }
+    match seen.len() {
+        0 => Ok(None),
+        1 => Ok(seen.pop()),
+        _ => Err(format!("several folders are named {project:?} ({}); send to an agent's handle instead", seen.join(", "))),
+    }
 }
 
 /// `to` as given; for "counterpart" the one online peer of the other client paired with `me`, or when none is
@@ -201,7 +240,7 @@ fn new_id() -> String {
 }
 
 fn messages() -> Vec<(PathBuf, Value)> {
-    let mut v: Vec<(PathBuf, Value)> = fs::read_dir(msgs_dir()).into_iter().flatten().flatten().filter_map(|e| read(&e.path()).map(|m| (e.path(), m))).collect();
+    let mut v: Vec<(PathBuf, Value)> = records(msgs_dir()).filter_map(|p| read(&p).map(|m| (p, m))).collect();
     v.sort_by_key(|(_, m)| m["created"].as_u64().unwrap_or(0));
     v
 }
@@ -244,11 +283,15 @@ pub fn send(me: &Me, to: &str, kind: &str, body: &str, retry_key: &str, reply_to
         Some(r) => all.iter().find(|(_, m)| m["id"] == r).map(|(_, m)| m["thread"].clone()).unwrap_or_else(|| json!(r)),
         None => Value::Null,
     };
+    let to_cwd = match to.split_once('@') {
+        Some((_, p)) if is_project_address(to) => project_folder(me, p)?,
+        _ => None,
+    };
     let id = new_id();
     let created = now();
     let thread = if thread.is_null() { json!(id) } else { thread };
     let m = json!({ "id": id, "thread": thread, "from": me.handle, "fromName": me.name, "fromClient": me.client, "project": me.project,
-        "to": to, "kind": kind, "body": body, "replyTo": reply_to, "retryKey": retry_key, "created": created, "expires": created + EXPIRES_MS, "acked": null });
+        "to": to, "toCwd": to_cwd, "kind": kind, "body": body, "replyTo": reply_to, "retryKey": retry_key, "created": created, "expires": created + EXPIRES_MS, "acked": null });
     write_whole(&msgs_dir().join(format!("{id}.json")), &m)?;
     audit("send", json!({ "id": id, "thread": m["thread"], "from": me.handle, "fromName": me.name, "to": to, "kind": kind, "body": body, "replyTo": reply_to, "project": me.project }));
     Ok(json!({ "id": id, "thread": m["thread"], "expires": m["expires"] }))
@@ -367,9 +410,25 @@ mod tests {
         assert_eq!(resolve(&a, "Codex@P", |_, _| true).unwrap(), "codex@p");
         // Mail to a project address waits for whichever Codex next works there; the first to ack takes it.
         let m = send(&a, "codex@p", "question", "for the next codex", "k5", None).unwrap();
-        let y = Me { handle: "y".into(), client: "codex".into(), name: "y".into(), project: "P".into(), cwd: "D".into(), anchor: 4, anchor_started: 7 };
+        let y = Me { handle: "y".into(), client: "codex".into(), name: "y".into(), project: "P".into(), cwd: "C".into(), anchor: 4, anchor_started: 7 };
         assert_eq!(inbox(&y, 10).len(), 1);
         assert_eq!(inbox(&x, 10).len(), 1);
+        // Another folder with the same name is another project.
+        let z = Me { handle: "z".into(), client: "codex".into(), name: "z".into(), project: "p".into(), cwd: "E\\p".into(), anchor: 5, anchor_started: 7 };
+        assert!(inbox(&z, 10).is_empty());
+        save_peer(&z).unwrap();
+        let w = Me { handle: "w".into(), client: "claude".into(), name: "w".into(), project: "q".into(), cwd: "F\\q".into(), anchor: 6, anchor_started: 7 };
+        assert!(send(&w, "codex@p", "question", "which p?", "k6", None).unwrap_err().contains("several folders"));
+        // A message still being written is not in anyone's inbox yet.
+        fs::write(msgs_dir().join("9.tmp1"), json!({ "id": "9", "to": "y", "expires": u64::MAX, "acked": null }).to_string()).unwrap();
+        assert!(inbox(&y, 10).iter().all(|m| m["id"] != "9"));
+        // A resumed Claude session's mail follows it from its first handle to its real one.
+        let first_name = me("tmp", 11);
+        save_peer(&first_name).unwrap();
+        let held = send(&a, "tmp", "question", "before the resume", "k7", None).unwrap();
+        save_peer(&me("real", 11)).unwrap();
+        assert!(!peer_exists("tmp"));
+        assert!(inbox(&me("real", 11), 10).iter().any(|m| m["id"] == held["id"]));
         assert!(ack(&b, m["id"].as_str().unwrap()).is_err());
         ack(&y, m["id"].as_str().unwrap()).unwrap();
         assert!(inbox(&x, 10).is_empty());
