@@ -38,18 +38,18 @@ fn split(line: &str) -> Option<(&str, i64, i64, &str)> {
     Some((date, day, day * 86_400 + h * 3600 + m * 60 + s, rest.split_once("] ")?.1))
 }
 
-/// `started <id> (<kind>[, exclusive or game test] "<session>") after N s in line`: the id, the session, the wait.
+/// `started <id> (<kind>[, exclusive or game test] "<session>") after N s in line[, X GB free]`: the id, the session, the wait.
 fn started(msg: &str) -> Option<(&str, &str, u32)> {
     let (id, rest) = msg.strip_prefix("started ")?.split_once(" (")?;
-    let (who, wait) = rest.strip_suffix(" s in line")?.rsplit_once(" after ")?;
+    let (who, wait) = rest.rsplit_once(" s in line")?.0.rsplit_once(" after ")?;
     Some((id, who.split_once('"')?.1.strip_suffix("\")")?, wait.parse().ok()?))
 }
 
-/// `finished <id>: exit C after N s`: the id, whether it failed, the run time.
+/// `finished <id>: exit C after N s[, up to X GB]`: the id, whether it failed, the run time.
 fn finished(msg: &str) -> Option<(&str, bool, u32)> {
     let (id, rest) = msg.strip_prefix("finished ")?.split_once(": exit ")?;
-    let (code, secs) = rest.strip_suffix(" s")?.split_once(" after ")?;
-    Some((id, code.parse::<i32>().ok()? != 0, secs.parse().ok()?))
+    let (code, secs) = rest.split_once(" after ")?;
+    Some((id, code.parse::<i32>().ok()? != 0, secs.split_once(" s")?.0.parse().ok()?))
 }
 
 fn from_log(text: &str, at: u64, today: i64) -> Value {
@@ -119,6 +119,16 @@ fn run_min(jobs: &[&Job]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_in_the_log_lines_changes_nothing() {
+        for s in ["", ", 22.1 GB free"] {
+            assert_eq!(started(&format!("started 1-2.json (run, exclusive \"a after b\") after 9 s in line{s}")), Some(("1-2.json", "a after b", 9)));
+        }
+        for s in ["", ", up to 3.4 GB"] {
+            assert_eq!(finished(&format!("finished 1-2.json: exit 101 after 75 s{s}")), Some(("1-2.json", true, 75)));
+        }
+    }
 
     #[test]
     fn stats_come_from_the_log_lines() {

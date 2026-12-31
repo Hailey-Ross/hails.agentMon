@@ -1317,6 +1317,7 @@
     const down = scrollY > 12;
     if (down === scrolledDown) return;
     scrolledDown = down;
+    document.documentElement.classList.toggle('scrolled', down);
     const h = $('hero');
     if (h && tall.matches && shownView === 'home') {
       h.classList.toggle('mini', down); h.classList.toggle('held', down);
@@ -1511,12 +1512,12 @@
         ${s.lastSaid && !opts.short ? `<div class="said"><span class="who">claude</span>${esc(s.lastSaid)}</div>` : ''}
       </div></div>`;
   }
-  // The Codex conversation paired with this session through the agents' mailbox (same project folder).
+  // The open Codex conversations paired with this session through the agents' mailbox (same project folder).
   function codexLine(s) {
     if (!app || !mailbox || !s.running) return '';
     const h = 'claude-' + String(s.id).replace(/[^a-z0-9]/gi, '').slice(0, 8);
-    const cx = mailbox.peers.filter((p) => p.client === 'codex' && (p.pairs || []).includes(h));
-    return cx.map((p) => `<div class="said sub"><span class="who">codex</span>${esc(p.name)} · ${p.online ? 'online' : 'offline'}</div>`).join('');
+    const cx = mailbox.peers.filter((p) => p.client === 'codex' && p.online && (p.pairs || []).includes(h));
+    return cx.map((p) => `<div class="said sub"><span class="who">codex</span>${esc(p.name)} · online</div>`).join('');
   }
   const card = (key, tone, title, count, link, body, extra) =>
     `<section class="card" data-key="${key}" data-tone="${tone}"${extra || ''}><div class="card-h"><span class="dot"></span><h2>${esc(title)}</h2>${count != null ? `<span class="n">${count}</span>` : ''}${link || ''}</div>${body}</section>`;
@@ -1703,8 +1704,8 @@
       const p = gateParts(st);
       const cx = codexQueue(st);
       const pick = (id, name, on, wait) => `<button class="lane-tab ${id}" data-lane="${id}" aria-pressed="${lane === id}"><b>${name}</b><span>${on} working · ${wait} waiting</span></button>`;
-      const head = `<div class="head"><h1>Orchestration queue</h1></div>${cx ? `<div class="lane-tabs" data-key="lane-tabs">${pick('claude', 'Claude', p ? p.g.jobs.length : 0, p ? p.g.waiting.length : 0)}${pick('codex', 'Codex', (st.codex.jobs || []).length, (st.codex.waiting || []).length)}</div>` : ''}`;
-      const lanes = (claude) => `<div class="lanes${cx ? ' two show-' + lane : ''}"><section class="lane claude" data-key="lane-claude"><div class="lane-h"><h2>Claude's queue</h2><p>Builds and tests from every agent, taking turns.</p></div>${claude}</section>${cx}</div>`;
+      const head = `<div class="head"><h1>Orchestration queue</h1></div>${cx ? `<div class="lane-tabs" data-key="lane-tabs">${pick('claude', 'This PC', p ? p.g.jobs.length : 0, p ? p.g.waiting.length : 0)}${pick('codex', 'Codex', (st.codex.jobs || []).length, (st.codex.waiting || []).length)}</div>` : ''}`;
+      const lanes = (claude) => `<div class="lanes${cx ? ' two show-' + lane : ''}"><section class="lane claude" data-key="lane-claude"><div class="lane-h"><h2>This PC's queue</h2><p>Heavy work from every agent and from Codex, taking turns.</p></div>${claude}</section>${cx}</div>`;
       if (!p) return head + lanes(card('none', '', 'The gate is starting', null, '', '<div class="empty">No queue data yet.</div>'));
       const howto = `<div class="rows mono-help">
         <div class="sub"><b>agentmon-run guide</b> · the rules, for any agent · <b>agentmon-run checkin</b> · say hello, get the news</div>
@@ -1733,7 +1734,9 @@
   function codexQueue(st) {
     const c = st.codex;
     if (!c) return '';
-    const jobs = c.jobs || [], waiting = c.waiting || [], recent = c.recent || [];
+    const jobs = c.jobs || [], waiting = c.waiting || [], recent = c.recent || [], todo = c.todo || [];
+    // Mote flutters while a job runs and sits still otherwise (the web copy has no pictures).
+    const mote = app ? `<img class="mote" src="/art/mote${jobs.length && !matchMedia('(prefers-reduced-motion: reduce)').matches ? '-flutter' : ''}.webp" alt="">` : '';
     const since = (t) => fmt((Date.now() - t) / 1000);
     const row = (key, tone, x, when, tags) => `<div class="row ${tone}" data-key="${esc(key)}">${av(x.project || '?', 'sm')}<div class="row-main">
         <div class="row-top"><b>${esc(x.session || x.project || 'An agent')}</b><span class="when">${esc(when)}</span></div>
@@ -1743,9 +1746,11 @@
     const resets = c.resets ? `<div class="sub">The week starts over ${esc(new Date(c.resets).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' }))}</div>` : '';
     const gauges = `<div class="gauges">${gauge('Places', 100 * jobs.length / Math.max(1, c.places), `${jobs.length} of ${c.places} in use`, jobs.length >= c.places)}
         ${c.used != null ? gauge('Week', c.used, Math.round(c.used) + '% used', c.used >= 90) + resets : ''}</div>`;
-    return `<section class="lane codex" data-key="lane-codex"><div class="lane-h"><h2>Codex's queue</h2><p>Jobs agents gave Codex. Codex windows you type in are not listed.</p></div>
+    return `<section class="lane codex" data-key="lane-codex"><div class="lane-h">${mote}<h2>Codex's queue</h2><p>Jobs agents gave Codex. Codex windows you type in are not listed.</p></div>
         ${card('cx-now', jobs.length ? 'busy' : '', 'Working now', jobs.length || null, '', gauges + rowsOr(jobs.map((j) => row('cj-' + j.pid, 'busy', j, since(j.started), work(j))), 'Codex has no jobs right now.'))}
         ${card('cx-next', waiting.length ? 'warn' : '', 'Up next', waiting.length || null, '', rowsOr(waiting.map((w) => row('cw-' + w.pid, 'warn', w, 'waiting ' + since(w.created))), 'Nothing waiting.'))}
+        ${c.todo ? card('cx-todo', todo.length < 3 ? 'warn' : '', 'To-do list', todo.length || null, '', `<div class="hint">${todo.length < 3 ? (todo.length ? 'Nearly empty.' : 'Empty.') + ' Agents can add jobs for later.' : 'agentMon starts the next one when Codex is free.'}</div>`
+          + (todo.length ? `<div class="rows">${todo.map((w) => row('ct-' + w.id, '', w, 'added ' + ago(w.created), tag('plain', w.kind === 'build' ? 'Blender' : 'research'))).join('')}</div>` : '')) : ''}
         ${card('cx-recent', '', 'Recently finished', null, '', rowsOr(recent.map((r) => row('cr-' + r.at + r.session, r.ok ? '' : 'bad', r, ago(r.at),
           tag(r.ok ? 'good' : 'bad', r.ok ? 'done' : 'failed') + tag('plain', 'took ' + fmt(r.seconds)))), 'No finished jobs yet.'))}
       </section>`;
@@ -1850,11 +1855,18 @@
     const gauge = (label, frac, text, tone) => `<div class="gauge ${tone}"><span class="label">${label}</span><div class="meter"><span style="width:${Math.min(100, Math.max(2, frac * 100)).toFixed(0)}%"></span></div><span class="gv">${esc(text)}</span></div>`;
     // The status line the agent keeps under the same name says in plain words what it is doing.
     const doing = (x) => { const k = x.session && st.kitten.find((l) => l.name === x.session); return k && k.text && !/^waiting:.*\b(queue|turn|slot)\b/i.test(k.text) ? `<div class="doing"><b>Now:</b> ${esc(k.text)}</div>` : ''; };
+    // A Blender run for Codex is a long command line; the lock says which model it is for.
+    const cmdLine = (x) => {
+      const locks = x.locks || [];
+      if (!locks.includes('codex-blender')) return x.cmd;
+      const folder = locks.find((l) => l !== 'codex-blender' && !l.startsWith('out:'));
+      return 'Codex: Blender run' + (folder ? ' for ' + folder.split(/[\\/]/).pop().replace(/_/g, ' ').trim() : '');
+    };
     const jobRow = (j) => {
       const secs = j.started ? (Date.now() - j.started) / 1000 : null;
       const hold = j.kind === 'hold';
       const act = j.gated ? qAct('cancel:' + j.id, hold ? 'Release' : 'Stop') : j.game ? '' : qAct('stop:' + j.pid, 'Stop');
-      const what = hold ? `slot reserved for a series of commands${j.expires ? ' · ' + fmt((j.expires - Date.now()) / 1000) + ' left' : ''}` : j.gated ? j.cmd : j.exe;
+      const what = hold ? `slot reserved for a series of commands${j.expires ? ' · ' + fmt((j.expires - Date.now()) / 1000) + ' left' : ''}` : j.gated ? cmdLine(j) : j.exe;
       const tags = [hold ? tag('busy', 'reserved') : j.kind === 'batch' ? tag('good', 'batch') : j.gated ? tag('good', 'through the gate') : j.game ? tag('plain', 'game') : tag('warn', 'outside the gate'),
         j.exclusive ? tag('bad', 'exclusive') : j.gameTest ? tag('warn', 'game test') : '', (j.locks || []).length ? tag('plain', 'lock: ' + j.locks.map((l) => l.split(/[\\/]/).pop()).join(', ')) : '',
         j.paused ? tag('bad', 'paused by agentMon · ' + fmt((Date.now() - j.paused) / 1000)) : '',
@@ -1869,7 +1881,7 @@
       const pid = app && w.sid && byId.get(w.sid) ? byId.get(w.sid).pid : 0;
       const eta = etas[i];
       const when = eta == null ? (i ? `after ${i} ahead` : 'next') : eta < 45 ? 'starts any moment' : `starts in about ${fmt(eta)}`;
-      const what = w.kind === 'hold' ? 'a slot for a series of commands' : w.cmd;
+      const what = w.kind === 'hold' ? 'a slot for a series of commands' : cmdLine(w);
       const tags = [w.kind === 'hold' ? tag('busy', 'hold') : w.kind === 'batch' ? tag('good', 'batch') : '', w.exclusive ? tag('bad', 'exclusive') : w.gameTest ? tag('warn', 'game test') : '',
         (w.locks || []).length ? tag('plain', 'lock: ' + w.locks.map((l) => l.split(/[\\/]/).pop()).join(', ')) : '',
         w.afterGame ? tag('ready', g.gaming ? 'after the game · keeps its place' : 'after a game') : '', tag('plain', when)].join('');
@@ -2227,6 +2239,16 @@
       if (a) { e.preventDefault(); post('open:' + a.href); }
     });
 
+    const about = document.createElement('dialog');
+    about.className = 'about';
+    document.body.appendChild(about);
+    const openAbout = () => {
+      about.innerHTML = `<img src="/art/mote.webp" alt="Mote, a felted wool bee with round glasses and a scarf"><h2>agentMon</h2><small>${esc(window.AGENTMON_VERSION || '')}</small>
+        <p>Every agent on your PC, in one hive.<br>Mote keeps the books.</p><div><a href="https://github.com/Hailey-Ross/hails.agentMon" target="_blank">GitHub</a><button autofocus>Close</button></div>`;
+      about.showModal();
+    };
+    about.addEventListener('click', (e) => { if (e.target === about || e.target.closest('button')) about.close(); });
+
     // Right-click menu: always on top, window size, theme, refresh, updates, minimize, close.
     const SIZES = [['Compact', 380, 560], ['Tall', 440, 900], ['Wide', 900, 620], ['Full dashboard', 1400, 900]];
     const menu = document.createElement('div');
@@ -2251,7 +2273,7 @@
           item('rep-usage', 'Share usage counts', { check: true, on: reports.usage, hint: 'weekly, counts only' }) : '') +
         '<hr>' + item('refresh', 'Refresh now') +
         (staged ? item('update-now', 'Restart to update', { hint: esc(staged) }) : item('update-check', 'Check for updates', { hint: esc(window.AGENTMON_VERSION || '') })) +
-        item('min', 'Minimize') + item('close', 'Close agentMon');
+        item('about', 'About agentMon') + item('min', 'Minimize') + item('close', 'Close agentMon');
       menu.hidden = false;
       const r = menu.getBoundingClientRect();
       menu.style.left = Math.max(4, Math.min(x, iw - r.width - 4)) + 'px';
@@ -2277,6 +2299,7 @@
       else if (act.startsWith('size:')) post(act);
       else if (act === 'resize') post('resize:se');
       else if (act.startsWith('theme:')) { localStorage.setItem('am-theme', act.slice(6)); applyTheme(); }
+      else if (act === 'about') openAbout();
       else if (act === 'refresh') { post('refresh'); toast('Refreshing'); }
       else if (act === 'update-check') { post('update-check'); toast('Checking for updates'); }
       else if (act === 'rep-always') { reports.always = !reports.always; post('reports-always:' + (reports.always ? 1 : 0)); toast(reports.always ? 'Crash reports will be sent without asking' : 'agentMon will ask before sending a crash report'); }

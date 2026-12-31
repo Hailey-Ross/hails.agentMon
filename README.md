@@ -1,4 +1,6 @@
-# agentMon
+<p align="center"><img src="docs/mote.png" alt="Mote, agentMon's mascot: a felted wool bee with round glasses and a scarf" width="190"></p>
+
+<h1 align="center">agentMon</h1>
 
 A small Windows desktop widget that shows what every AI agent on your PC is doing, in a hive theme: each open Claude
 Code session is a honeycomb cell it builds while it works, with a bee buzzing in it, and every sub-agent is a worker
@@ -16,7 +18,7 @@ focused it uses about 10 to 13% of one CPU core.
 - Start **agentMon** from the Start menu (or run `%LOCALAPPDATA%\agentMon\agentMon.exe`).
 - Drag the top strip to move it. Drag the bottom-right corner to resize it. It remembers where you left it.
 - **Right-click anywhere** for the menu: Always on top, window size (Compact, Tall, Wide, Full dashboard), resize by
-  dragging, theme, Refresh now, Check for updates, Minimize, Close.
+  dragging, theme, Refresh now, Check for updates, About, Minimize, Close.
 - Click a session (its row or its cell) to bring its window to the front.
 - Scroll with the mouse wheel; the rail at the bottom (or left, when wide) switches pages.
 - It updates itself from this repo's stable releases (checked after start and every 6 hours). The build gate's
@@ -88,6 +90,11 @@ agentmon-run checkin --session me                          # check in: shows on 
 **Sharing the machine.** When two jobs run at once (two slots, `"maxSlots": 2`), both drop to Low priority, along with
 everything they start, so neither slows the PC down; when one ends, the other gets its own priority back. A second job
 starts whenever a slot is free and memory allows, whatever the CPU load.
+
+**Memory**: the gate remembers the most memory each command used. Before it starts another job, it sets aside what that job
+and the running ones may still need (5 GB for one it has not seen), and `minFreeGb` must stay free on top. `gate.log` notes
+the free memory at each start and whenever it runs low. A waiting job whose shell gets ended keeps its place for 15 minutes:
+the same command queued again by the same agent goes back to it.
 
 `"shortSlots": 1` (with two or more slots) adds a place only for jobs known to take 3 minutes or less. When every slot
 is taken, such a job goes past longer ones that wait for a slot. Longer jobs never get more than `maxSlots` places.
@@ -181,7 +188,7 @@ code and run time), every entry that leaves the queue another way and why (relea
 when game mode starts and ends, and which program wrote the line.
 
 Settings (optional) go in `%LOCALAPPDATA%\agentMon\gate.json`, for example
-`{ "maxSlots": 1, "maxCpu": 70, "minFreeGb": 6, "pauseOutsiders": true, "games": ["mygame*"], "play": ["mygame.exe", "D:\\Games\\Port\\port.exe"] }`.
+`{ "maxSlots": 1, "maxCpu": 70, "minFreeGb": 8, "pauseOutsiders": true, "games": ["mygame*"], "play": ["mygame.exe", "D:\\Games\\Port\\port.exe"] }`.
 `"maxSlots": "auto"` lets several jobs run at once on a big machine (about one per 8 cores and 16 GB, 1 to 4, while
 `minFreeGb` is free; `maxCpu` only decides when a build started outside the gate is paused). `"games"` are heavy apps that agents run (a game build under
 test): they take a slot like a build and are never paused. `"play"` are games you play, for game mode.

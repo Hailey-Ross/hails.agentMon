@@ -18,6 +18,8 @@ macro_rules! eprintln {
 mod codex_budget;
 #[path = "../codex_queue.rs"]
 mod codex_queue;
+#[path = "../codex_todo.rs"]
+mod codex_todo;
 #[path = "../crash.rs"]
 mod crash;
 #[path = "../gate.rs"]
@@ -360,11 +362,33 @@ fn hand_off(exe: &std::path::Path, init: &str, out: &Out) -> Option<Next> {
 
 const RESEARCH_RULE: &str = "RESEARCH ONLY (a hard rule from the user): do not edit, create or delete any file, and do not build, \
 commit, push or install anything. Read, search and analyze, then report findings with file:line. Say \"not checked\" for anything you \
-could not confirm. If the task seems to need an edit, describe it instead of doing it. You may use up to 2 sub-agents at once, for \
+could not confirm. If the task seems to need an edit, describe it instead of doing it. Work lean: \
+search first, open only the parts of files the question needs, do not read anything twice, and stop as soon as it is answered. \
+Keep the report under 500 words unless the brief asks for another length or for a finished text: the answer first, then the \
+evidence, with no retelling of the brief and no extras nobody asked for. You may use up to 2 sub-agents at once, for \
 parts that do not depend on each other; start each with a fresh context (a copy of \
 this conversation fails in this mode) and a complete brief. They follow these same rules, and you check what they report. This is a \
 one-off run for the agent that asked: your report goes straight back to it, so the agentMon mailbox is off.";
 const REPORT_LOG_MAX: usize = 32 * 1024;
+
+const BLENDER_RULE: &str = "BLENDER JOB in the background, nobody is watching. Rules from the user: save files only in the current \
+folder; the sandbox refuses every other place, and you report that instead of working around it. No repo, code, config, install or \
+commit. Reading other folders is fine, but never open login or key files. You cannot start Blender or agentmon-run from here. To run a \
+script, write blender-run.json in the current folder, {\"script\":\"build.py\",\"args\":[\"--stage\",\"body\"]}, and end your turn with \
+one line on what you expect. The script is a file in this folder; it runs in Blender in the background with factory settings, in the \
+same sandbox. Its output comes back as your next message. One run per turn, each under 5 minutes, several renders in one run. After \
+each run open the renders yourself, compare them with the brief and fix what looks wrong. When the job is done or truly stuck, write no \
+blender-run.json: your last message is the report. Ask no questions: choose the sensible option and say so in the report. The agentMon \
+mailbox is off. You may use up to 2 sub-agents at once, each with a fresh context and a complete brief.";
+/// Runs of Blender in one job.
+const BLENDER_ROUNDS: usize = 24;
+/// A run is ended after this long; Codex is told to stay under 5 minutes.
+const BLENDER_MINUTES: u64 = 15;
+/// Printed once a run left the line, so an exit code of the gate is not taken for one of Blender.
+const BLENDER_STARTED: &str = "agentmon-mcp: started";
+/// Exit code: another job works in that Blender folder.
+const FOLDER_BUSY: i32 = 5;
+const BLENDER_SANDBOX: &str = "sandbox_mode=\"workspace-write\"";
 
 /// The current codex.exe: the VS Code extension's newest copy (its folder changes with every update), else PATH.
 fn find_codex() -> Option<std::path::PathBuf> {
@@ -401,19 +425,40 @@ fn mailbox_off() -> &'static [&'static str] {
     if set_up { &["-c", "mcp_servers.agentmon.enabled=false"] } else { &[] }
 }
 
-fn run_codex(codex: &std::path::Path, repo: &str, report: &std::path::Path, log: &std::path::Path, prompt: &str, minutes: u64, job: &mut codex_queue::Job) -> Result<(), String> {
+/// How Codex may work: it only reads, or it writes in its own Blender folder (going on with an earlier turn, if any).
+enum Mode<'a> {
+    Read,
+    Blender(Option<&'a str>),
+}
+
+fn codex_args(mode: &Mode, repo: &str) -> Vec<String> {
+    let mut a: Vec<&str> = match mode {
+        Mode::Read => vec!["exec", "-s", "read-only", "--ephemeral", "-C", repo],
+        Mode::Blender(None) => vec!["exec", "-s", "workspace-write", "-C", repo],
+        // Going on takes no -s and no -C: the setting below and the folder it starts in say the same.
+        Mode::Blender(Some(_)) => vec!["exec", "resume"],
+    };
+    if matches!(mode, Mode::Blender(_)) {
+        a.extend(["-c", BLENDER_SANDBOX, "-c", "approval_policy=\"never\""]);
+    }
+    // Up to 2 sub-agents besides the main one, which start none of their own.
+    a.extend(["--skip-git-repo-check", "--json", "-c", "agents.max_concurrent_threads_per_session=2", "-c", "agents.max_depth=1"]);
+    a.extend(mailbox_off());
+    a.into_iter().map(str::to_string).collect()
+}
+
+fn run_codex(codex: &std::path::Path, repo: &str, mode: &Mode, report: &std::path::Path, log: &std::path::Path, prompt: &str, minutes: u64, job: &mut codex_queue::Job) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     let out = std::fs::File::create(log).map_err(|e| e.to_string())?;
     let mut events = std::io::BufReader::new(std::fs::File::open(log).map_err(|e| e.to_string())?);
     let (mut progress, mut line) = (codex_queue::Progress::default(), Vec::new());
     let mut child = std::process::Command::new(codex)
-        .args(["exec", "-s", "read-only", "--ephemeral", "--skip-git-repo-check", "--json"])
-        // Up to 2 sub-agents besides the main one, which start none of their own.
-        .args(["-c", "agents.max_concurrent_threads_per_session=2", "-c", "agents.max_depth=1"])
-        .args(mailbox_off())
-        .args(["-C", repo, "-o"])
+        .args(codex_args(mode, repo))
+        .arg("-o")
         .arg(report)
+        .args(if let Mode::Blender(Some(thread)) = mode { Some(*thread) } else { None })
         .arg("-")
+        .current_dir(repo)
         .stdin(std::process::Stdio::piped())
         .stdout(out.try_clone().map_err(|e| e.to_string())?)
         .stderr(out)
@@ -448,6 +493,140 @@ fn run_codex(codex: &std::path::Path, repo: &str, report: &std::path::Path, log:
             }
         }
     }
+}
+
+/// The folder for a Blender job, inside the one the user set as `"blender"` in codex-budget.json (never that folder itself).
+fn blender_folder(root: Option<&str>, given: &str) -> Result<std::path::PathBuf, String> {
+    let root = root.filter(|r| !r.trim().is_empty()).ok_or("no folder for Blender work is set (\"blender\" in codex-budget.json)")?;
+    let full = |p: &str| std::path::absolute(p).map_err(|e| format!("{p}: {e}"));
+    let (root, folder) = (full(root)?, full(given)?);
+    let low = |p: &std::path::Path| p.display().to_string().to_lowercase().trim_end_matches('\\').to_string();
+    if low(&folder).strip_prefix(&low(&root)).is_some_and(|rest| rest.len() > 1 && rest.starts_with('\\')) {
+        Ok(folder)
+    } else {
+        Err(format!("a Blender job needs its own folder inside {}", root.display()))
+    }
+}
+
+/// The newest installed Blender.
+fn find_blender() -> Option<std::path::PathBuf> {
+    let version = |n: &str| -> Option<(u32, u32)> {
+        let (a, b) = n.strip_prefix("Blender ")?.split_once('.')?;
+        Some((a.parse().ok()?, b.parse().ok()?))
+    };
+    std::fs::read_dir(std::path::PathBuf::from(std::env::var_os("ProgramFiles")?).join("Blender Foundation"))
+        .ok()?
+        .flatten()
+        .filter_map(|e| Some((version(&e.file_name().to_string_lossy())?, e.path().join("blender.exe"))))
+        .filter(|(_, p)| p.is_file())
+        .max()
+        .map(|(_, p)| p)
+}
+
+/// What Codex asked to run: a .py file in its folder, and the script's arguments.
+fn blender_request(folder: &std::path::Path, text: &str) -> Result<(std::path::PathBuf, Vec<String>), String> {
+    let v: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("blender-run.json is no valid JSON: {e}"))?;
+    let name = v["script"].as_str().unwrap_or("");
+    let path = std::path::Path::new(name);
+    let inside = !name.is_empty() && path.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+    let script = folder.join(path);
+    if !inside || script.extension().is_none_or(|x| x != "py") || !script.is_file() {
+        return Err(format!("blender-run.json names no .py file in this folder: {name:?}"));
+    }
+    let args = v["args"].as_array().into_iter().flatten().map(|a| a.as_str().map_or_else(|| a.to_string(), str::to_string)).collect();
+    Ok((script, args))
+}
+
+/// Runs the script through the build gate, in the sandbox Codex itself has. The gate stays outside of it: from inside
+/// it could not take its place in line. Returns what to tell Codex.
+fn run_blender(codex: &std::path::Path, folder: &std::path::Path, who: &str, script: &std::path::Path, args: &[String]) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    let blender = find_blender().ok_or("Blender is not installed")?;
+    let tool = |name: &str| gate::dir().join(name);
+    let out = std::process::Command::new(tool("agentmon-run.exe"))
+        .args(["--session", &format!("{who} blender (codex)"), "--takes", "2m", "--lock", "codex-blender", "--wait-max", "180", "--"])
+        .arg(tool("agentmon-mcp.exe"))
+        .args(["limit", &BLENDER_MINUTES.to_string()])
+        .arg(codex)
+        .args(["sandbox", "-c", BLENDER_SANDBOX])
+        .arg(blender)
+        .args(["--background", "--factory-startup", "--python-exit-code", "1", "--python"])
+        .arg(script)
+        .arg("--")
+        .args(args)
+        .current_dir(folder)
+        // Else the gate thinks it could touch that build folder and keeps builds waiting.
+        .env_remove("CARGO_TARGET_DIR")
+        .stdin(std::process::Stdio::null())
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|e| format!("could not start agentmon-run: {e}"))?;
+    let code = out.status.code().unwrap_or(-1);
+    let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout).trim(), String::from_utf8_lossy(&out.stderr).trim());
+    match code {
+        4 => Err("the user canceled its Blender run in the queue. Do not start it again without asking them".into()),
+        3 if !text.contains(BLENDER_STARTED) => Err("its Blender run waited 3 hours in the queue and gave up".into()),
+        _ => Ok(format!("Blender ended with exit code {code}. The end of its output:\n{}\n\nLook at the results and go on.", clip(text.trim(), 5000, true))),
+    }
+}
+
+/// `agentmon-mcp limit MINUTES command...`: runs the command and ends its whole tree after that long.
+fn limit(args: &[String]) -> i32 {
+    let [minutes, program, rest @ ..] = args else { return 2 };
+    let Ok(minutes) = minutes.parse::<u64>() else { return 2 };
+    println!("{BLENDER_STARTED}");
+    let mut child = match std::process::Command::new(program).args(rest).spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("could not start {program}: {e}");
+            return 1;
+        }
+    };
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(minutes * 60);
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) => return s.code().unwrap_or(1),
+            Ok(None) if std::time::Instant::now() < until => std::thread::sleep(std::time::Duration::from_millis(300)),
+            _ => {
+                gate::end_tree(child.id());
+                eprintln!("ended: it ran longer than {minutes} minutes");
+                return 124;
+            }
+        }
+    }
+}
+
+fn thread_id(log: &str) -> Option<String> {
+    log.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|v| v["type"] == "thread.started").and_then(|v| Some(v["thread_id"].as_str()?.to_string()))
+}
+
+/// A Blender job: Codex writes a script, this runs it and shows Codex the outcome, until Codex asks for no more runs.
+/// `tokens` adds up all turns but the last, whose output stays in `log`.
+fn blender_job(codex: &std::path::Path, ask: &Ask, report: &std::path::Path, log: &std::path::Path, job: &mut codex_queue::Job, tokens: &mut u64) -> Result<(), String> {
+    let folder = std::path::Path::new(&ask.repo);
+    let request = folder.join("blender-run.json");
+    let _ = std::fs::remove_file(&request);
+    let mut prompt = format!("{BLENDER_RULE}\n\n{}", ask.brief);
+    let mut thread: Option<String> = None;
+    for _ in 0..BLENDER_ROUNDS {
+        run_codex(codex, &ask.repo, &Mode::Blender(thread.as_deref()), report, log, &prompt, ask.minutes, job)?;
+        let Ok(text) = std::fs::read_to_string(&request) else { return Ok(()) };
+        std::fs::remove_file(&request).map_err(|e| format!("could not take blender-run.json: {e}"))?;
+        let said = String::from_utf8_lossy(&std::fs::read(log).unwrap_or_default()).into_owned();
+        *tokens += codex_budget::tokens_used(&said).unwrap_or(0);
+        thread = thread.or_else(|| thread_id(&said));
+        if thread.is_none() {
+            return Err("Codex gave no conversation to go on with".into());
+        }
+        prompt = match blender_request(folder, &text) {
+            Ok((script, args)) => {
+                job.progress(&codex_queue::Progress { doing: "waiting for Blender", ..Default::default() });
+                run_blender(codex, folder, &ask.who_name, &script, &args)?
+            }
+            Err(e) => e,
+        };
+    }
+    Err(format!("stopped after {BLENDER_ROUNDS} runs of Blender"))
 }
 
 fn codex_limit_file() -> std::path::PathBuf {
@@ -535,11 +714,6 @@ fn codex_turn(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
     }
 }
 
-/// `agentmon-mcp research [--repo DIR] [--brief FILE] [--out FILE] [--minutes N] [--retry] [--for-user]`: one read-only Codex job for
-/// the calling agent, CODEX_JOBS at a time on this PC (Codex's sandbox enforces read-only; the rule leads the brief). The brief
-/// and the report go into the mailbox's audit log, so the Mail page shows what Codex was asked and what it found. The
-/// report is printed. Exit 3: Codex is at its usage limit, or this project is past its share of it (see codex_budget;
-/// `--for-user`, for a job the user asked for, skips the share).
 /// Whether git would offer this file for a commit: it is inside a repository and not ignored there.
 fn could_be_committed(file: &std::path::Path) -> bool {
     use std::os::windows::process::CommandExt;
@@ -551,23 +725,64 @@ fn could_be_committed(file: &std::path::Path) -> bool {
     r.is_ok_and(|s| s.code() == Some(1))
 }
 
+/// One Codex job as an agent asked for it.
+struct Ask {
+    /// Where it reads; for a Blender job the folder it writes in.
+    repo: String,
+    brief: String,
+    out: Option<String>,
+    minutes: u64,
+    retry: bool,
+    for_user: bool,
+    blender: bool,
+    who: String,
+    who_name: String,
+    owner: String,
+}
+
+impl Ask {
+    fn save(&self) -> Value {
+        json!({ "repo": self.repo, "brief": self.brief, "out": self.out, "minutes": self.minutes, "forUser": self.for_user,
+            "blender": self.blender.then_some(&self.repo), "who": self.who, "whoName": self.who_name, "owner": self.owner })
+    }
+
+    fn load(v: &Value) -> Option<Self> {
+        let s = |k: &str| v[k].as_str().map(str::to_string);
+        Some(Ask { repo: s("repo")?, brief: s("brief")?, out: s("out"), minutes: v["minutes"].as_u64()?, retry: false, for_user: v["forUser"] == true,
+            blender: v["blender"].is_string(), who: s("who")?, who_name: s("whoName")?, owner: s("owner")? })
+    }
+}
+
+const RESEARCH_USAGE: &str = "usage: agentmon-mcp research [--repo DIR | --blender DIR] [--brief FILE] [--out FILE] [--minutes N] [--later] [--retry] [--for-user]  (the brief on stdin without --brief)\n       \
+--later puts the job on Codex's to-do list: agentMon starts it when Codex is free (needs --out)\n       agentmon-mcp todo [drop ID]  shows the list, or takes a job off it";
+
+/// `agentmon-mcp research`: one Codex job for the calling agent, CODEX_JOBS at a time on this PC. Research is read-only (Codex's
+/// sandbox enforces it; the rule leads the brief); `--blender DIR` lets it write in that one folder and runs its scripts. The
+/// brief and the report go into the mailbox's audit log, so the Mail page shows what Codex was asked and what it found.
+/// The report is printed. Exit 3: Codex is at its usage limit, or this project is past its share of it (see codex_budget;
+/// `--for-user`, for a job the user asked for, skips the share). `--later` puts the job on the to-do list instead.
 fn research(args: &[String]) -> i32 {
     let mut repo = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
-    let (mut brief_file, mut out_file, mut minutes) = (None, None, 20u64);
-    let retry = args.iter().any(|a| a == "--retry");
-    let for_user = args.iter().any(|a| a == "--for-user");
-    let mut it = args.iter().filter(|a| *a != "--retry" && *a != "--for-user");
+    let (mut brief_file, mut out_file, mut minutes, mut blender) = (None, None, 20u64, None);
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    let (retry, for_user, later) = (has("--retry"), has("--for-user"), has("--later"));
+    let mut it = args.iter().filter(|a| !["--retry", "--for-user", "--later"].contains(&a.as_str()));
     while let Some(a) = it.next() {
         match (a.as_str(), it.next().filter(|v| !v.starts_with("--"))) {
             ("--repo", Some(v)) => repo = v.clone(),
+            ("--blender", Some(v)) => blender = Some(v.clone()),
             ("--brief", Some(v)) => brief_file = Some(v.clone()),
             ("--out", Some(v)) => out_file = Some(v.clone()),
             ("--minutes", Some(v)) if v.parse::<u64>().is_ok_and(|m| (1..=240).contains(&m)) => minutes = v.parse().unwrap_or(minutes),
             _ => {
-                eprintln!("usage: agentmon-mcp research [--repo DIR] [--brief FILE] [--out FILE] [--minutes N] [--retry] [--for-user]  (the brief on stdin without --brief)");
+                eprintln!("{RESEARCH_USAGE}");
                 return 2;
             }
         }
+    }
+    if later && out_file.is_none() {
+        eprintln!("research: --later needs --out, the file the report goes to");
+        return 2;
     }
     for f in [&brief_file, &out_file].into_iter().flatten() {
         if could_be_committed(std::path::Path::new(f)) {
@@ -593,15 +808,6 @@ fn research(args: &[String]) -> i32 {
         eprintln!("research: the brief is empty");
         return 2;
     }
-    let Some(codex) = find_codex() else {
-        eprintln!("research: codex.exe not found (the VS Code Codex extension, or PATH)");
-        return 1;
-    };
-    let out_now = || codex_limit(gate::now_ms()).filter(|_| !retry);
-    if let Some(said) = out_now() {
-        say_codex_is_out(&said);
-        return 3;
-    }
     // The share goes by the agent's own project, whatever repo it asks about.
     let (who, who_name, owner) = identify(None, None)
         .ok()
@@ -615,7 +821,117 @@ fn research(args: &[String]) -> i32 {
             |m| (m.handle, m.name, m.project),
         );
     let owner = if owner.is_empty() { leaf(&repo) } else { owner };
-    let mut job = codex_queue::Job::wait(&gate::dir(), &who_name, &owner, &repo, &brief);
+    let is_blender = blender.is_some();
+    if let Some(b) = blender {
+        let made = blender_folder(codex_budget::blender_root().as_deref(), &b).and_then(|f| std::fs::create_dir_all(&f).map(|_| f).map_err(|e| e.to_string()));
+        repo = match made {
+            Ok(f) => f.display().to_string(),
+            Err(e) => {
+                eprintln!("research: not started: {e}");
+                return 2;
+            }
+        };
+    }
+    // The widget starts listed jobs from its own folder.
+    let full = |p: String| std::path::absolute(&p).map_or(p, |f| f.display().to_string());
+    let ask = Ask { repo: full(repo), brief, out: out_file.map(full), minutes, retry, for_user, blender: is_blender, who, who_name, owner };
+    if later {
+        return match codex_todo::add(&gate::dir(), ask.save()) {
+            Ok(id) => {
+                println!("On Codex's to-do list as {id}. agentMon starts it when Codex is free; the report goes to {}, with a message in your agentMon inbox.", ask.out.as_deref().unwrap_or(""));
+                0
+            }
+            Err(e) => {
+                eprintln!("research: could not put it on the list: {e}");
+                1
+            }
+        };
+    }
+    run_ask(&ask)
+}
+
+/// `agentmon-mcp todo-next`, started by the widget: works on the oldest job of the to-do list.
+fn todo_next() -> i32 {
+    let dir = gate::dir();
+    let Some(claim) = codex_todo::claim(&dir) else { return 0 };
+    let Some(ask) = Ask::load(&claim.job) else {
+        claim.done();
+        return 2;
+    };
+    let code = run_ask(&ask);
+    if code == FOLDER_BUSY {
+        claim.back();
+        return code;
+    }
+    if code == 3 {
+        claim.later(&dir);
+        return 3;
+    }
+    let id = claim.job["id"].as_str().unwrap_or("").to_string();
+    let out = ask.out.clone().unwrap_or_default();
+    // It failed before Codex started, so nothing wrote the reason yet.
+    if code != 0 && !std::path::Path::new(&out).is_file() {
+        let _ = std::fs::write(&out, "FAILED: the job could not start. Run it without --later to see why.");
+    }
+    claim.done();
+    let me = mail::Me { handle: "codex-todo".into(), client: "codex".into(), name: "Codex's to-do list".into(), project: ask.owner.clone(), cwd: String::new(), anchor: 0, anchor_started: 0 };
+    let body = format!("Your Codex job \"{}\" {}. Report: {out}\nNot audited: check each claim before you use it.", codex_queue::title(&ask.brief), if code == 0 { "is done" } else { "failed" });
+    // The agent may be gone by now; the report file is there either way.
+    let _ = mail::send(&me, &ask.who, "done", &body, &id, None);
+    code
+}
+
+/// `agentmon-mcp todo [drop ID]`.
+fn todo(args: &[String]) -> i32 {
+    let dir = gate::dir();
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => {
+            let all = codex_todo::snapshot(&dir);
+            if all.is_empty() {
+                println!("Codex's to-do list is empty.");
+            }
+            for j in all {
+                println!("{}  {}  {}", j["id"].as_str().unwrap_or(""), j["session"].as_str().unwrap_or(""), j["title"].as_str().unwrap_or(""));
+            }
+            0
+        }
+        ["drop", id] if codex_todo::remove(&dir, id) => {
+            println!("Removed {id}.");
+            0
+        }
+        ["drop", id] => {
+            eprintln!("todo: {id} is not waiting on the list (it may be running already)");
+            1
+        }
+        _ => {
+            eprintln!("{RESEARCH_USAGE}");
+            2
+        }
+    }
+}
+
+fn run_ask(ask: &Ask) -> i32 {
+    let Ask { repo, brief, who, who_name, owner, .. } = ask;
+    if ask.blender {
+        let _ = std::fs::create_dir_all(repo);
+    }
+    let _folder = match ask.blender.then(|| codex_todo::take_folder(std::path::Path::new(repo))) {
+        Some(None) => {
+            eprintln!("research: not started: another Codex job works in {repo}. With --later this one waits for it.");
+            return FOLDER_BUSY;
+        }
+        lock => lock,
+    };
+    let Some(codex) = find_codex() else {
+        eprintln!("research: codex.exe not found (the VS Code Codex extension, or PATH)");
+        return 1;
+    };
+    let out_now = || codex_limit(gate::now_ms()).filter(|_| !ask.retry);
+    if let Some(said) = out_now() {
+        say_codex_is_out(&said);
+        return 3;
+    }
+    let mut job = codex_queue::Job::wait(&gate::dir(), who_name, owner, repo, brief);
     let turn = match codex_turn(&gate::dir()) {
         Ok(f) => f,
         Err(e) => {
@@ -631,11 +947,11 @@ fn research(args: &[String]) -> i32 {
     let limits = codex_budget::limits(&codex);
     if let Some(l) = &limits {
         eprintln!("research: Codex is at {:.0}% of its limit", l.used);
-        if !for_user {
+        if !ask.for_user {
             let home = std::path::PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default());
             let claudes: std::collections::HashSet<u32> = live::processes().into_iter().filter(|p| p.exe == "claude.exe").map(|p| p.pid).collect();
             let active = codex_budget::in_use(&home.join(".claude").join("sessions"), |pid| claudes.contains(&pid), gate::now_ms());
-            match codex_budget::Budget::load().verdict(&owner, &active, l, &codex_budget::uses(), gate::now_ms()) {
+            match codex_budget::Budget::load().verdict(owner, &active, l, &codex_budget::uses(), gate::now_ms()) {
                 codex_budget::Verdict::Go(note) => {
                     if let Some(n) = note {
                         eprintln!("research: {n}");
@@ -649,15 +965,20 @@ fn research(args: &[String]) -> i32 {
         }
     }
     let id = format!("r{}-{}", gate::now_ms(), std::process::id());
-    let project = leaf(&repo);
+    let project = leaf(repo);
     let codex_name = "codex (research)";
-    mail::audit("research", json!({ "id": id, "thread": id, "from": who, "fromName": who_name, "to": codex_name, "kind": "research", "title": codex_queue::title(&brief), "body": brief.trim(), "project": project }));
+    mail::audit("research", json!({ "id": id, "thread": id, "from": who, "fromName": who_name, "to": codex_name, "kind": "research", "title": codex_queue::title(brief), "body": brief.trim(), "project": project }));
     let tmp = std::env::temp_dir().join(format!("agentmon-research-{id}"));
     let _ = std::fs::create_dir_all(&tmp);
     let (report_path, log_path) = (tmp.join("report.md"), tmp.join("codex.log"));
     job.run();
     let began = std::time::Instant::now();
-    let ran = run_codex(&codex, &repo, &report_path, &log_path, &format!("{RESEARCH_RULE}\n\n{brief}"), minutes, &mut job);
+    let mut earlier = 0;
+    let ran = if ask.blender {
+        blender_job(&codex, ask, &report_path, &log_path, &mut job, &mut earlier)
+    } else {
+        run_codex(&codex, repo, &Mode::Read, &report_path, &log_path, &format!("{RESEARCH_RULE}\n\n{brief}"), ask.minutes, &mut job)
+    };
     let mut report = std::fs::read_to_string(&report_path).unwrap_or_default().trim().to_string();
     let mut ok = ran.is_ok() && !report.is_empty();
     job.finish(ok, began.elapsed().as_secs());
@@ -665,10 +986,10 @@ fn research(args: &[String]) -> i32 {
     drop(turn);
     let mut limit = None;
     let log = String::from_utf8_lossy(&std::fs::read(&log_path).unwrap_or_default()).into_owned();
-    let tokens = codex_budget::tokens_used(&log);
+    let tokens = codex_budget::tokens_used(&log).map(|t| t + earlier).or((earlier > 0).then_some(earlier));
     // One that ran for a while and was stopped used Codex too, though it prints no count.
     if ok || tokens.is_some() || began.elapsed().as_secs() >= 60 {
-        codex_budget::add_use(&owner, tokens, limits.map_or(gate::now_ms() - 7 * 24 * 60 * 60_000, |l| l.start));
+        codex_budget::add_use(owner, tokens, limits.map_or(gate::now_ms() - 7 * 24 * 60 * 60_000, |l| l.start));
     }
     if ok {
         let _ = std::fs::remove_file(codex_limit_file());
@@ -687,9 +1008,11 @@ fn research(args: &[String]) -> i32 {
     let cut = if logged.len() < report.len() { "\n\n(cut here; the full report went to the caller)" } else { "" };
     mail::audit("research", json!({ "id": format!("{id}-report"), "thread": id, "from": codex_name, "to": who, "toName": who_name, "kind": if ok { "report" } else { "failed" },
         "body": format!("{logged}{cut}"), "replyTo": id, "project": project }));
-    if let Some(f) = out_file {
-        if let Err(e) = std::fs::write(&f, &report) {
-            eprintln!("research: could not write {f}: {e}");
+    if let Some(f) = &ask.out {
+        if let Err(e) = std::fs::write(f, &report) {
+            let kept = gate::dir().join(format!("codex-report-{id}.md"));
+            let _ = std::fs::write(&kept, &report);
+            eprintln!("research: could not write {f}: {e}; the report is in {}", kept.display());
             ok = false;
         }
     }
@@ -705,6 +1028,15 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == "research") {
         std::process::exit(research(&args[1..]));
+    }
+    if args.first().is_some_and(|a| a == "todo-next") {
+        std::process::exit(todo_next());
+    }
+    if args.first().is_some_and(|a| a == "todo") {
+        std::process::exit(todo(&args[1..]));
+    }
+    if args.first().is_some_and(|a| a == "limit") {
+        std::process::exit(limit(&args[1..]));
     }
     let stdin = std::io::stdin();
     let out: Out = std::sync::Arc::new(std::sync::Mutex::new(std::io::stdout()));
@@ -804,6 +1136,52 @@ mod tests {
         assert_eq!(research(&["--minutes".into(), "18446744073709551615".into()]), 2);
         assert_eq!(research(&["--out".into(), "--minutes".into()]), 2);
         assert_eq!(research(&["--brief".into(), "no such brief file".into()]), 2);
+    }
+
+    #[test]
+    fn a_blender_job_stays_in_its_folder() {
+        let ok = |g: &str| blender_folder(Some("E:\\Models"), g).is_ok();
+        assert!(ok("E:\\Models\\bee") && ok("e:/models/cars/sedan"));
+        assert!(!ok("E:\\Models") && !ok("E:\\Models\\") && !ok("E:\\ModelsOther\\x") && !ok("E:\\Models\\..\\x") && !ok("C:\\x"));
+        assert!(blender_folder(None, "E:\\Models\\bee").is_err());
+        let dir = std::env::temp_dir().join(format!("agentmon-blender-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.py"), "").unwrap();
+        std::fs::write(dir.join("a.txt"), "").unwrap();
+        let (script, args) = blender_request(&dir, r#"{"script":"a.py","args":["--stage",2]}"#).unwrap();
+        assert_eq!((script, args), (dir.join("a.py"), vec!["--stage".to_string(), "2".to_string()]));
+        for bad in [r#"{"script":"../a.py"}"#, r#"{"script":"C:\\a.py"}"#, r#"{"script":"a.txt"}"#, r#"{"script":"gone.py"}"#, "{}", "no"] {
+            assert!(blender_request(&dir, bad).is_err(), "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_command_past_its_limit_is_ended() {
+        let run = |a: &[&str]| limit(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(run(&["1", "cmd.exe", "/c", "exit 7"]), 7);
+        assert_eq!(run(&["0", "cmd.exe", "/c", "ping -n 30 127.0.0.1 >nul"]), 124);
+        assert_eq!(run(&["x", "cmd.exe"]), 2);
+    }
+
+    #[test]
+    fn only_a_blender_job_may_write() {
+        let args = |m: Mode| codex_args(&m, "E:\\Models\\bee").join(" ");
+        let read = args(Mode::Read);
+        assert!(read.contains("-s read-only") && read.contains("--ephemeral") && !read.contains("workspace-write"));
+        let (first, next) = (args(Mode::Blender(None)), args(Mode::Blender(Some("id"))));
+        assert!(first.contains("-s workspace-write -C E:\\Models\\bee") && !first.contains("--ephemeral"));
+        assert!(next.starts_with("exec resume") && next.contains(BLENDER_SANDBOX) && !next.contains(" -s "));
+        assert!([first, next].iter().all(|a| a.contains("approval_policy=\"never\"")));
+    }
+
+    #[test]
+    fn a_listed_job_comes_back_as_it_was_asked() {
+        let a = Ask { repo: "E:\\Models\\bee".into(), brief: "b".into(), out: Some("C:\\r.md".into()), minutes: 45, retry: true, for_user: true, blender: true, who: "w".into(), who_name: "W".into(), owner: "o".into() };
+        let b = Ask::load(&a.save()).unwrap();
+        assert_eq!((b.repo, b.brief, b.out, b.minutes, b.for_user, b.blender, b.who), (a.repo, a.brief, a.out, 45, true, true, a.who));
+        assert!(!b.retry, "it never pushes past the limit by itself");
+        assert_eq!(research(&["--later".into(), "--brief".into(), "x".into()]), 2, "no place for the report");
     }
 
     #[test]

@@ -171,6 +171,11 @@ pub fn my_turn(dir: &Path) -> bool {
     is_turn(&entries(dir), std::process::id())
 }
 
+/// Whether a place is free and nobody waits for it.
+pub fn has_room(dir: &Path) -> bool {
+    entries(dir).len() < PLACES
+}
+
 fn is_turn(entries: &[Value], pid: u32) -> bool {
     // Oldest first, so what stands before me in the list came before me. One not listed cannot be ordered: it may try.
     let Some(at) = entries.iter().position(|e| e["pid"] == pid) else { return true };
@@ -186,7 +191,7 @@ pub fn snapshot(dir: &Path, now: u64) -> Value {
     if seen["end"].as_u64().is_none_or(|end| now >= end) {
         seen = Value::Null;
     }
-    json!({ "jobs": jobs, "waiting": waiting, "places": PLACES, "used": seen["used"], "resets": seen["end"], "recent": recent(dir) })
+    json!({ "jobs": jobs, "waiting": waiting, "places": PLACES, "used": seen["used"], "resets": seen["end"], "recent": recent(dir), "todo": crate::codex_todo::snapshot(dir) })
 }
 
 #[cfg(test)]

@@ -11,6 +11,8 @@
 
 #[allow(dead_code)] // shared with the bridge, which writes the entries
 mod codex_queue;
+#[allow(dead_code)] // mostly used by agentmon-mcp
+mod codex_todo;
 mod crash;
 mod dashboard;
 mod focus;
@@ -55,6 +57,11 @@ const FONTS: [(&str, &[u8]); 3] = [
     ("/fonts/bricolage-grotesque-latin.woff2", include_bytes!("../fonts/bricolage-grotesque-latin.woff2")),
     ("/fonts/figtree-latin.woff2", include_bytes!("../fonts/figtree-latin.woff2")),
     ("/fonts/jetbrains-mono-latin.woff2", include_bytes!("../fonts/jetbrains-mono-latin.woff2")),
+];
+
+const IMAGES: [(&str, &[u8]); 2] = [
+    ("/art/mote.webp", include_bytes!("../art/mote.webp")),
+    ("/art/mote-flutter.webp", include_bytes!("../art/mote-flutter.webp")),
 ];
 
 const REFRESH_EVERY: Duration = Duration::from_secs(60);
@@ -244,6 +251,25 @@ fn start_live(proxy: EventLoopProxy<UserEvent>, actions: mpsc::Receiver<String>)
     });
 }
 
+/// Starts the next job of Codex's to-do list whenever Codex has a free place, so nobody has to wake it. Each job is its
+/// own process and outlives the widget.
+fn start_codex_todo() {
+    thread::spawn(|| loop {
+        thread::sleep(Duration::from_secs(10));
+        let dir = gate::dir();
+        if codex_todo::due(&dir, gate::now_ms()) {
+            use std::os::windows::process::CommandExt;
+            let _ = std::process::Command::new(dir.join("agentmon-mcp.exe"))
+                .arg("todo-next")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+        }
+    });
+}
+
 /// Checks for a newer stable release a minute after start, then every 6 hours (numbered builds only).
 fn start_updater(proxy: EventLoopProxy<UserEvent>, now: mpsc::Receiver<()>) {
     update::clean_up();
@@ -305,8 +331,8 @@ fn serve(req: &Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
         "/board.css" => (Cow::Borrowed(BOARD_CSS.as_bytes()), "text/css; charset=utf-8"),
         "/theme.js" => (Cow::Borrowed(THEME_JS.as_bytes()), "text/javascript; charset=utf-8"),
         "/web.js" => (Cow::Borrowed(WEB_JS.as_bytes()), "text/javascript; charset=utf-8"),
-        p => match FONTS.iter().find(|(n, _)| *n == p) {
-            Some((_, b)) => (Cow::Borrowed(*b), "font/woff2"),
+        p => match FONTS.iter().chain(&IMAGES).find(|(n, _)| *n == p) {
+            Some((_, b)) => (Cow::Borrowed(*b), if p.ends_with(".webp") { "image/webp" } else { "font/woff2" }),
             None => return Response::builder().status(StatusCode::NOT_FOUND).body(Cow::Borrowed(&b""[..])).unwrap(),
         },
     };
@@ -346,6 +372,7 @@ fn main() {
     let (action_tx, action_rx) = mpsc::channel::<String>();
     start_scanner(wake_rx, proxy.clone());
     start_live(proxy.clone(), action_rx);
+    start_codex_todo();
     start_updater(proxy.clone(), update_rx);
     start_reports();
     let latest = std::sync::Arc::new(std::sync::Mutex::new(dashboard::Latest::default()));

@@ -1,5 +1,6 @@
 //! Shares Codex's usage limit over its window (a week) between the agents in use: a daily pace and a share per
 //! project. `codex-budget.json` in the agentMon folder changes the shares: `{ "other": 3, "shares": { "<project folder>": 4 } }`,
+//! `"blender": "E:\\Blender"` is the one folder Codex's Blender jobs may write in (each in its own folder there; none without it),
 //! and `"daily": 20` opens that many percent each day instead of an equal part of the window.
 
 use crate::gate;
@@ -45,6 +46,11 @@ fn file(name: &str) -> PathBuf {
 
 fn read(name: &str) -> Value {
     std::fs::read(file(name)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null)
+}
+
+/// The folder the user set for Codex's Blender work.
+pub fn blender_root() -> Option<String> {
+    read("codex-budget.json")["blender"].as_str().map(str::to_string)
 }
 
 impl Budget {

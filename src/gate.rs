@@ -102,7 +102,7 @@ impl Config {
             builds: list("builds", &["cargo.exe", "rustc.exe", "msbuild.exe", "cmake.exe", "ninja.exe", "cl.exe", "link.exe", "devenv.exe", "gradle.exe"]),
             games: list("games", &["skate3rust*", "skate3recomp*"]),
             max_cpu: v["maxCpu"].as_f64().unwrap_or(70.0),
-            min_free_gb: v["minFreeGb"].as_f64().unwrap_or(6.0),
+            min_free_gb: v["minFreeGb"].as_f64().unwrap_or(8.0),
             // One heavy job at a time unless gate.json says otherwise: a number, or "auto" to scale with the machine.
             max_slots: if v["maxSlots"] == "auto" { None } else { Some(v["maxSlots"].as_u64().unwrap_or(1).max(1) as usize) },
             short_slots: v["shortSlots"].as_u64().unwrap_or(0) as usize,
@@ -160,6 +160,7 @@ fn matches(name: &str, pats: &[String]) -> bool {
     })
 }
 
+#[derive(Clone, Copy)]
 pub struct Machine {
     pub cores: usize,
     pub total_gb: f64,
@@ -179,6 +180,121 @@ pub fn machine() -> Machine {
 
 pub fn slots(cfg: &Config, m: &Machine) -> usize {
     cfg.max_slots.unwrap_or_else(|| (m.cores / 8).min((m.total_gb / 16.0) as usize).clamp(1, 4))
+}
+
+/// `{ "<command>": { "mb": <most memory it used>, "at": <last run, ms> } }`
+fn memory_file() -> PathBuf {
+    dir().join("run-memory.json")
+}
+
+fn read_memory() -> serde_json::Map<String, Value> {
+    std::fs::read(memory_file()).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| v.as_object().cloned()).unwrap_or_default()
+}
+
+/// Remember the most memory a job used. While it runs the number only goes up (a job that gets killed has taught it too); a
+/// finished run that needed less lowers it a step.
+#[allow(dead_code)]
+pub fn record_memory(t: &Ticket, mb: u64, finished: bool) {
+    let mut map = read_memory();
+    for key in [Some(duration_key(&t.cmd)), family(t)].into_iter().flatten() {
+        learn(&mut map, key, mb, finished, now_ms());
+    }
+    save_whole(&memory_file(), Value::Object(map).to_string());
+}
+
+fn learn(map: &mut serde_json::Map<String, Value>, key: String, mb: u64, finished: bool, now: u64) {
+    let old = map.get(&key).and_then(|r| r["mb"].as_u64()).unwrap_or(0);
+    let mb = mb.max(if finished { old * 4 / 5 } else { old });
+    map.insert(key, json!({ "mb": mb, "at": now }));
+    while map.len() > MAX_DURATIONS {
+        let Some(k) = map.iter().min_by_key(|(_, r)| r["at"].as_u64().unwrap_or(0)).map(|(k, _)| k.clone()) else { break };
+        map.remove(&k);
+    }
+}
+
+/// What a job is expected to need when nothing is known about it.
+const UNKNOWN_GB: f64 = 5.0;
+
+/// The most memory `t` is expected to use. A game test has its own rule (see `GAME_GB`).
+fn need_gb(t: &Ticket, memory: &serde_json::Map<String, Value>) -> f64 {
+    if t.game_test {
+        return 0.0;
+    }
+    let known = |k: &str| memory.get(k).and_then(|r| r["mb"].as_f64()).map(|mb| mb / 1000.0);
+    let need = known(&duration_key(&t.cmd)).or_else(|| known(&family(t)?)).unwrap_or(UNKNOWN_GB);
+    // Gradle works in a daemon outside the job's own processes, so what was measured is too low.
+    if t.cmd.to_lowercase().contains("gradle") { need.max(UNKNOWN_GB) } else { need }
+}
+
+fn job_name(runner: u32) -> Vec<u16> {
+    format!("Local\\agentmon-run-{runner}\0").encode_utf16().collect()
+}
+
+/// Puts this agentmon-run, and so everything it starts from now on, in a Windows job object: Git Bash starts programs that no
+/// longer have it as an ancestor. The job is only for looking: it limits nothing and ends nothing.
+#[allow(dead_code)]
+pub fn track_children() {
+    use windows_sys::Win32::System::JobObjects::*;
+    // SAFETY: the name and the limits outlive the calls. The handle stays open until this process ends, which keeps the name.
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), job_name(std::process::id()).as_ptr());
+        if job.is_null() {
+            return;
+        }
+        let mut l: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        // Programs that start others outside their job (browsers) fail without this.
+        l.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&raw const l).cast(), std::mem::size_of_val(&l) as u32);
+        AssignProcessToJobObject(job, windows_sys::Win32::System::Threading::GetCurrentProcess());
+    }
+}
+
+/// The processes in the job object of agentmon-run `runner` (none for an older one, or a hold).
+fn job_members(runner: u32) -> Vec<u32> {
+    use windows_sys::Win32::System::JobObjects::*;
+    // From winnt.h; windows-sys leaves it out.
+    const JOB_OBJECT_QUERY: u32 = 4;
+    // SAFETY: the handle is checked and closed; the buffer is aligned for its header and its size is passed in.
+    unsafe {
+        let job = OpenJobObjectW(JOB_OBJECT_QUERY, 0, job_name(runner).as_ptr());
+        if job.is_null() {
+            return Vec::new();
+        }
+        // Two counts (u32 each), then the ids.
+        let mut buf = [0usize; 1024];
+        let ok = QueryInformationJobObject(job, JobObjectBasicProcessIdList, buf.as_mut_ptr().cast(), std::mem::size_of_val(&buf) as u32, std::ptr::null_mut()) != 0;
+        CloseHandle(job);
+        let n = if ok { *buf.as_ptr().cast::<u32>().add(1) as usize } else { 0 };
+        buf[1..].iter().take(n).map(|p| *p as u32).collect()
+    }
+}
+
+/// Everything that belongs to the job of agentmon-run `runner`.
+fn members(runner: u32, procs: &[Proc]) -> HashSet<u32> {
+    let mut all: HashSet<u32> = tree(runner, procs).into_iter().collect();
+    for p in job_members(runner) {
+        all.extend(tree(p, procs));
+    }
+    all
+}
+
+/// Physical memory the job of agentmon-run `root` uses now, in GB.
+#[allow(dead_code)]
+pub fn tree_gb(root: u32, procs: &[Proc]) -> f64 {
+    members(root, procs).into_iter().filter_map(crate::live::memory).sum::<u64>() as f64 / 1e9
+}
+
+/// The machine as it would be once every running job and `me` use the most memory they are expected to. The free memory
+/// alone says nothing about jobs that only just started.
+#[allow(dead_code)]
+pub fn at_peak(m: &Machine, me: &Ticket, tickets: &[Ticket], procs: &[Proc]) -> Machine {
+    // A hold's process is its whole agent session, so what its commands use now is not known.
+    let running: Vec<(&Ticket, f64)> = tickets.iter().filter(|t| t.running && t.path != me.path).map(|t| (t, if t.kind == "hold" { 0.0 } else { tree_gb(t.pid, procs) })).collect();
+    Machine { free_gb: m.free_gb - still_needed(me, &running, &read_memory()), ..*m }
+}
+
+fn still_needed(me: &Ticket, running: &[(&Ticket, f64)], memory: &serde_json::Map<String, Value>) -> f64 {
+    need_gb(me, memory) + running.iter().map(|(t, now)| (need_gb(t, memory) - now).max(0.0)).sum::<f64>()
 }
 
 /// System CPU load between two samples, in percent.
@@ -843,6 +959,37 @@ pub fn drop_place(ticket: &Path) {
     let _ = std::fs::remove_file(place_file(ticket));
 }
 
+/// How long an entry that lost its agentmon-run keeps its place for the same job queued again.
+const LOST_SECS: u64 = 15 * 60;
+
+/// Keeps the place of a waiting entry whose processes were ended from outside (Claude Code stops waiting shells when memory
+/// runs low), for `reclaim`.
+#[allow(dead_code)]
+pub fn keep_place(t: &Ticket) {
+    if !t.running && t.kind != "hold" {
+        let place = read_place(&t.path).unwrap_or(t.place);
+        save_whole(&t.path.with_extension("lost"), json!({ "session": t.session, "cwd": t.cwd, "cmd": t.cmd, "place": place }).to_string());
+    }
+}
+
+/// Gives `me`, a new entry, the place the same job of the same agent had before it was ended while waiting. True if it had one.
+#[allow(dead_code)]
+pub fn reclaim(me: &Ticket) -> bool {
+    let Some(rd) = me.path.parent().and_then(|d| std::fs::read_dir(d).ok()) else { return false };
+    let mut lost: Vec<(u64, PathBuf)> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "lost") && !older(p, LOST_SECS)).filter_map(|p| {
+        let v: Value = serde_json::from_slice(&std::fs::read(&p).ok()?).ok()?;
+        let same = v["session"] == me.session.as_str() && v["cwd"] == me.cwd.as_str() && v["cmd"] == me.cmd.as_str();
+        Some((v["place"].as_u64().filter(|_| same)?, p))
+    }).collect();
+    lost.sort();
+    // Whoever removes the file has the place: two new entries never share one.
+    lost.into_iter().any(|(place, p)| std::fs::remove_file(&p).is_ok() && save_place(&me.path, place))
+}
+
+fn older(p: &Path, secs: u64) -> bool {
+    std::fs::metadata(p).ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|a| a.as_secs() > secs)
+}
+
 /// Says that a game test counts as exclusive now. Its own file, because its agentmon-run may rewrite the ticket.
 fn exclusive_file(ticket: &Path) -> PathBuf {
     ticket.with_extension("exclusive")
@@ -916,6 +1063,12 @@ fn read_tickets_in(queue: &Path, alive: &HashMap<u32, &Proc>) -> Vec<Ticket> {
     let gone = |pid: u32| trusted && !alive.contains_key(&pid) && ended(pid);
     for e in rd.flatten() {
         let p = e.path();
+        if p.extension().is_some_and(|x| x == "lost") {
+            if older(&p, LOST_SECS) {
+                let _ = std::fs::remove_file(&p);
+            }
+            continue;
+        }
         let mark = p.extension().is_some_and(|x| x == "place" || x == "exclusive");
         if mark || p.extension().is_some_and(|x| x == "canceled") {
             // A mark nobody picked up (a released hold has no runner polling it), or one whose ticket is gone.
@@ -942,6 +1095,10 @@ fn read_tickets_in(queue: &Path, alive: &HashMap<u32, &Proc>) -> Vec<Ticket> {
             ""
         };
         if !why.is_empty() {
+            if waiting && expires == 0 {
+                let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
+                keep_place(&Ticket { path: p.clone(), place: v["created"].as_u64().unwrap_or(0), session: s("session"), cwd: s("cwd"), cmd: s("cmd"), kind: s("kind"), ..Default::default() });
+            }
             remove_ticket(&p);
             log(&format!("removed {}: {why} ({} processes listed)", e.file_name().to_string_lossy(), alive.len()));
             continue;
@@ -1496,7 +1653,7 @@ pub fn nested_in<'a>(pid: u32, procs: &[Proc], tickets: &'a [Ticket]) -> Option<
 #[allow(dead_code)]
 pub fn tree_cpu(root: u32, procs: &[Proc], cpu_ms: impl Fn(u32) -> Option<u64>) -> Vec<(u32, u64)> {
     let gate: HashSet<u32> = procs.iter().filter(|p| p.exe == "agentmon-run.exe").map(|p| p.pid).collect();
-    tree(root, procs).into_iter().filter(|p| !gate.contains(p)).filter_map(|p| cpu_ms(p).map(|ms| (p, ms))).collect()
+    members(root, procs).into_iter().filter(|p| !gate.contains(p)).filter_map(|p| cpu_ms(p).map(|ms| (p, ms))).collect()
 }
 
 pub fn last_admit_file() -> PathBuf {
@@ -1520,6 +1677,8 @@ pub struct Keeper {
     games_seen: HashMap<(u32, String), bool>,
     /// Jobs lowered to Idle while a game runs: pid -> the priority class it had (0 = nothing to give back).
     lowered: HashMap<u32, u32>,
+    /// Free memory is low (logged once each time).
+    low: bool,
     /// The game last published in gaming.json.
     gaming: Option<String>,
     /// Usage counts: milliseconds of game mode and of shared slots not yet written, and the last tick.
@@ -1530,7 +1689,7 @@ impl Keeper {
     pub fn new() -> Self {
         resume_leftovers();
         Keeper { cfg: Config::load(), cfg_read: now_ms(), cpu: CpuMeter::default(), paused: HashMap::new(), released: HashSet::new(),
-            games_seen: HashMap::new(), lowered: HashMap::new(), gaming: None, usage: (0, 0, now_ms()) }
+            games_seen: HashMap::new(), lowered: HashMap::new(), low: false, gaming: None, usage: (0, 0, now_ms()) }
     }
 
     /// Resume everything this keeper paused and give lowered jobs their priority back (the widget is closing).
@@ -1689,6 +1848,14 @@ impl Keeper {
         changed |= before != self.paused.len();
 
         let running_tickets = tickets.iter().filter(|t| t.running).count();
+        if !self.low && m.free_gb < self.cfg.min_free_gb * 0.75 {
+            self.low = true;
+            let who: Vec<String> = tickets.iter().filter(|t| t.running && t.kind != "hold").map(|t| format!("\"{}\" {:.1} GB", t.session, tree_gb(t.pid, procs))).collect();
+            log(&format!("memory is low: {:.1} GB free; running: {}", m.free_gb, if who.is_empty() { "nothing".into() } else { who.join(", ") }));
+        } else if self.low && m.free_gb >= self.cfg.min_free_gb {
+            self.low = false;
+            log(&format!("memory is fine again: {:.1} GB free", m.free_gb));
+        }
         // An exclusive job or hold keeps the machine to itself, and an outside build does not suit a game test.
         let exclusive = tickets.iter().any(|t| t.running && is_test(t));
         if self.cfg.pause_outsiders {
@@ -2364,7 +2531,9 @@ mod tests {
     fn a_job_that_only_waits_on_the_gate_counts_as_quiet() {
         let p = |pid, ppid, exe: &str| Proc { pid, ppid, exe: exe.into() };
         let procs = [p(10, 1, "powershell.exe"), p(11, 10, "agentmon-run.exe"), p(12, 10, "game.exe")];
-        assert_eq!(tree_cpu(10, &procs, |pid| Some(pid as u64)), vec![(10, 10), (12, 12)]);
+        let mut cpu = tree_cpu(10, &procs, |pid| Some(pid as u64));
+        cpu.sort_unstable();
+        assert_eq!(cpu, vec![(10, 10), (12, 12)]);
     }
 
     /// An entry named `name` that runs `cmd`.
@@ -2542,6 +2711,56 @@ mod tests {
         let wait = |cmd: &str| start(&[runs(entry("r", cmd, 1, &["r"]), NOW), game_test("g", 2)], &usual, "g");
         assert_eq!(wait("cargo build"), Some(NOW));
         assert_eq!(wait("script"), Some(NOW + 60_000));
+    }
+
+    #[test]
+    fn a_start_leaves_room_for_what_running_jobs_still_need() {
+        let mut memory = serde_json::Map::new();
+        learn(&mut memory, "big".into(), 12_000, true, 1);
+        learn(&mut memory, "small".into(), 1_000, true, 1);
+        let (big, small, new) = (entry("b", "big", 1, &[]), entry("s", "small", 2, &[]), entry("n", "never seen", 3, &[]));
+        // Just started, it uses 2 of its 12 GB; one past its usual need counts as done growing.
+        assert_eq!(still_needed(&small, &[(&big, 2.0)], &memory), 11.0);
+        assert_eq!(still_needed(&small, &[(&big, 14.0)], &memory), 1.0);
+        assert_eq!(still_needed(&new, &[(&new, 1.0)], &memory), 2.0 * UNKNOWN_GB - 1.0);
+        assert_eq!(still_needed(&game_test("g", 4), &[], &memory), 0.0);
+        learn(&mut memory, "gradlew build".into(), 1_000, true, 1);
+        assert_eq!(still_needed(&entry("j", "gradlew build", 5, &[]), &[], &memory), UNKNOWN_GB);
+        // Less in a finished run lowers it a step, less in a running one does not.
+        learn(&mut memory, "big".into(), 3_000, false, 2);
+        assert_eq!(memory["big"]["mb"], 12_000);
+        learn(&mut memory, "big".into(), 3_000, true, 3);
+        assert_eq!(memory["big"]["mb"], 9_600);
+    }
+
+    #[test]
+    fn a_job_object_lists_what_a_runner_started() {
+        assert!(job_members(std::process::id()).is_empty());
+        track_children();
+        let mut c = std::process::Command::new("cmd").args(["/c", "ping -n 6 127.0.0.1 >nul"]).spawn().unwrap();
+        let all = job_members(std::process::id());
+        assert!(all.contains(&std::process::id()) && all.contains(&c.id()), "{all:?}");
+        // Found without the process list, as when the parent link is gone.
+        assert!(members(std::process::id(), &[]).contains(&c.id()));
+        end_tree(c.id());
+        let _ = c.wait();
+    }
+
+    #[test]
+    fn a_waiting_job_that_was_ended_gets_its_place_back_once() {
+        let dir = std::env::temp_dir().join(format!("agentmon-lost-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let job = |file: &str, cmd: &str, at: u64| Ticket { path: dir.join(file), session: "a".into(), ..entry("x", cmd, at, &[]) };
+        let old = job("100-1.json", "cargo test", 100);
+        keep_place(&old);
+        assert!(!reclaim(&job("300-3.json", "cargo build", 300)), "another job");
+        let again = job("400-4.json", "cargo test", 400);
+        assert!(reclaim(&again));
+        assert_eq!(read_place(&again.path), Some(100));
+        assert!(!reclaim(&job("500-5.json", "cargo test", 500)), "used up");
+        keep_place(&Ticket { running: true, ..old });
+        assert!(!reclaim(&job("600-6.json", "cargo test", 600)), "it had its turn");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

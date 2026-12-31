@@ -128,6 +128,23 @@ const AGENT_SCRIPTS: [(&str, &str); 10] = [
     ("@anthropic-ai/claude-code", "Claude Code"),
 ];
 
+/// Physical memory a process uses now, in bytes.
+#[allow(dead_code)]
+pub fn memory(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    // SAFETY: the handle is checked and closed; the counters are plain data and their size is passed in.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut c: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        let ok = K32GetProcessMemoryInfo(h, &mut c, std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32) != 0;
+        CloseHandle(h);
+        ok.then_some(c.WorkingSetSize as u64)
+    }
+}
+
 /// CPU time a process has used so far (kernel + user), in milliseconds.
 pub fn cpu_ms(pid: u32) -> Option<u64> {
     // SAFETY: the handle is checked and closed; the FILETIME outputs are plain data.

@@ -121,7 +121,10 @@ svg.ic { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-wid
 @media (min-height: 700px) {
   .hero { position: sticky; top: calc(var(--bar-h) + 8px); z-index: 20;
     transition: height 0.4s var(--ease), margin-bottom 0.4s var(--ease), box-shadow 0.4s var(--ease); }
-  .hero.mini { height: var(--mini-h); box-shadow: 0 -12px 0 6px var(--bg), var(--shadow); }
+  .hero.mini { height: var(--mini-h); }
+  /* Scrolled: the top bar reaches down to the banner, so nothing shows in the gap between them. */
+  html.app .topbar { transition: box-shadow 0.25s var(--ease), border-color 0.25s var(--ease); }
+  html.app.scrolled .topbar { box-shadow: 0 9px 0 var(--bg); border-bottom-color: transparent; }
   .hero.held { margin-bottom: calc(var(--hero-h) - var(--mini-h)); }
   /* The text going away fades fast; the text coming in waits until the cells have glided past it. */
   .hello.full, .hero.mini .hello.strip { transition: opacity 0.25s var(--ease) 0.2s, transform 0.4s var(--ease) 0.1s; }
@@ -144,7 +147,8 @@ svg.ic { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-wid
 .lanes.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .lane { display: grid; gap: 18px; align-content: start; min-width: 0; }
 .lane-h { padding: 0 2px 10px 12px; border-left: 4px solid var(--honey); }
-.lane.codex .lane-h { border-color: var(--ready); }
+.lane.codex .lane-h { min-height: 62px; border-color: var(--ready); }
+.lane-h .mote { float: left; height: 62px; margin: -6px 12px 0 0; }
 .lane-h h2 { font: 750 24px/1.1 var(--font-display); letter-spacing: -0.02em; }
 .lane-h p { margin: 5px 0 0; color: var(--fg-2); font-size: 13.5px; }
 .lane-tabs { display: none; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; }
@@ -215,6 +219,8 @@ a.row:hover { background: var(--surface-3); transform: translateX(2px); }
 
 /* Tags */
 .tag { display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 9px; border-radius: 99px; background: var(--surface-3); color: var(--fg-2); font-size: 11.5px; font-weight: 600; white-space: nowrap; }
+.row-top .tag { min-width: 0; max-width: 100%; display: inline-block; line-height: 22px; overflow: hidden; text-overflow: ellipsis; }
+.row-top .tag i { display: inline-block; margin-right: 6px; }
 .tag i { width: 7px; height: 7px; clip-path: var(--hexv); background: currentColor; flex: none; }
 .tag.busy { color: var(--busy); background: color-mix(in oklab, var(--busy) 15%, transparent); }
 .tag.ready { color: var(--ready); background: color-mix(in oklab, var(--ready) 15%, transparent); }
@@ -355,6 +361,17 @@ html.app .topbar { user-select: none; background: color-mix(in oklab, var(--bg) 
 .toast.show { transform: translate(-50%, 0); opacity: 1; pointer-events: auto; }
 .toast button { flex: none; height: 30px; padding: 0 12px; border-radius: 9px; background: var(--honey); color: var(--honey-ink); font-weight: 700; }
 @media (min-width: 821px) { .toast { bottom: 24px; } }
+
+/* About: Mote, the version, the page on GitHub */
+.about { width: 290px; margin: auto; padding: 18px 26px 20px; border: 1px solid var(--line-hi); border-radius: 22px; background: var(--surface); color: var(--fg); text-align: center; box-shadow: 0 18px 50px rgba(0, 0, 0, 0.45); }
+.about::backdrop { background: rgba(0, 0, 0, 0.45); }
+.about img { height: 150px; }
+.about h2 { margin: 6px 0 0; font: 750 24px/1.1 var(--font-display); letter-spacing: -0.02em; }
+.about small { color: var(--fg-3); }
+.about p { margin: 8px -10px 14px; color: var(--fg-2); font-size: 14px; }
+.about div { display: flex; gap: 10px; }
+.about a, .about button { flex: 1; padding: 8px 0; border: 1px solid var(--line-hi); border-radius: 12px; background: none; color: inherit; font: inherit; text-decoration: none; cursor: pointer; }
+.about a:hover, .about button:hover { background: var(--surface-2); }
 
 /* After a crash: what would be sent, and the question */
 .crash { position: fixed; inset: 0; z-index: 110; display: grid; place-items: center; padding: 16px; background: rgba(0, 0, 0, 0.45); }

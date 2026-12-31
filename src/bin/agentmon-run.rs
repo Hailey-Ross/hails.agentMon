@@ -43,6 +43,8 @@ macro_rules! eprintln {
 
 #[path = "../codex_queue.rs"]
 mod codex_queue;
+#[path = "../codex_todo.rs"]
+mod codex_todo;
 #[path = "../crash.rs"]
 mod crash;
 #[path = "../gate.rs"]
@@ -54,6 +56,7 @@ mod live;
 
 use std::collections::{HashMap, HashSet};
 use std::process::{Command, ExitCode};
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
 use gate::{Config, CpuMeter, Ticket};
@@ -291,14 +294,16 @@ fn wait_turn(ticket: &mut Ticket, opts: &Opts) -> Result<(), u8> {
             continue;
         }
         let spare = gate::spare_place(ticket, &tickets, &cfg, &m, jobs, game.is_some(), &usual, &passes, now);
-        if (ahead == 0 || spare) && !yields && gate::admissible(ticket, &tickets, &cfg, &m, jobs, gate::last_admit(), now, &usual) {
+        let turn = (ahead == 0 || spare) && !yields;
+        let peak = if turn && jobs > 0 { gate::at_peak(&m, ticket, &tickets, &procs) } else { m };
+        if turn && gate::admissible(ticket, &tickets, &cfg, &peak, jobs, gate::last_admit(), now, &usual) {
             // One admission at a time across all runners.
             if let Some(lock) = gate::admit_lock() {
                 if !still_mine(ticket) {
                     return Err(CANCELED);
                 }
                 // Another entry may have started, or the user moved one, since the look above.
-                let (_, tickets) = snapshot();
+                let (procs, tickets) = snapshot();
                 gate::take_place(ticket, &tickets);
                 let jobs = tickets.iter().filter(|t| t.running).count() + outside;
                 let passes = gate::passes();
@@ -307,7 +312,8 @@ fn wait_turn(ticket: &mut Ticket, opts: &Opts) -> Result<(), u8> {
                 // Starting ahead of one any other way uses up one of the few passes it gives.
                 let past = if fits { None } else { gate::can_pass(ticket, &tickets, game.is_some(), &usual, &passes) };
                 let first = gate::line_ahead(ticket, &tickets, game.is_some(), &usual, &passes, now) == 0 || gate::spare_place(ticket, &tickets, &cfg, &m, jobs, game.is_some(), &usual, &passes, now);
-                if !first || !gate::admissible(ticket, &tickets, &cfg, &m, jobs, gate::last_admit(), now, &usual) {
+                let peak = gate::at_peak(&gate::machine(), ticket, &tickets, &procs);
+                if !first || !gate::admissible(ticket, &tickets, &cfg, &peak, jobs, gate::last_admit(), now, &usual) {
                     continue;
                 }
                 ticket.running = true;
@@ -333,7 +339,7 @@ fn wait_turn(ticket: &mut Ticket, opts: &Opts) -> Result<(), u8> {
                 }
                 gate::save_whole(&gate::last_admit_file(), now.to_string());
                 drop(lock);
-                gate::log(&format!("started {} ({}{} \"{}\") after {} s in line", gate::ticket_id(ticket), ticket.kind, if ticket.exclusive { ", exclusive" } else if ticket.game_test { ", game test" } else { "" }, ticket.session, now.saturating_sub(ticket.created) / 1000));
+                gate::log(&format!("started {} ({}{} \"{}\") after {} s in line, {:.1} GB free", gate::ticket_id(ticket), ticket.kind, if ticket.exclusive { ", exclusive" } else if ticket.game_test { ", game test" } else { "" }, ticket.session, now.saturating_sub(ticket.created) / 1000, m.free_gb));
                 let kind = match ticket.kind.as_str() { "hold" => "gate.holds", "batch" => "gate.batches", _ => "gate.jobs" };
                 for (name, on) in [(kind, true), ("gate.jobs.exclusive", ticket.exclusive), ("gate.jobs.after_game", ticket.after_game)] {
                     if on {
@@ -370,6 +376,8 @@ fn wait_turn(ticket: &mut Ticket, opts: &Opts) -> Result<(), u8> {
             format!("\"{}\" is using {}", t.session, l.strip_prefix("out:").map(|o| format!("the build folder {o}")).unwrap_or_else(|| l.clone()))
         } else if ticket.game_test && jobs > 0 {
             format!("a game test starts alone, or beside one compile or unit test job with {:.0} GB free ({jobs} running, now {:.1} GB)", cfg.min_free_gb + gate::GAME_GB, m.free_gb)
+        } else if turn && jobs > 0 && peak.free_gb < cfg.min_free_gb {
+            format!("not enough memory: {:.1} GB free, but this job and the {jobs} running may still need {:.1} GB, and {:.0} GB stay free", m.free_gb, m.free_gb - peak.free_gb, cfg.min_free_gb)
         } else {
             format!("{jobs} heavy job{} running, CPU {load:.0}%, {:.1} GB free", if jobs == 1 { "" } else { "s" }, m.free_gb)
         };
@@ -396,6 +404,7 @@ fn wait_turn(ticket: &mut Ticket, opts: &Opts) -> Result<(), u8> {
             // Nobody reads this any more: the shell or agent that queued it is gone, so it leaves the line.
             if writeln!(std::io::stderr(), "agentmon-run: {note}").is_err() {
                 gate::log(&format!("{} left the line: what started it is gone", gate::ticket_id(ticket)));
+                gate::keep_place(ticket);
                 gate::remove_ticket(&ticket.path);
                 return Err(3);
             }
@@ -431,6 +440,10 @@ agentMon build gate: how agents use it (agentmon-run guide prints this; it alway
   jobs known to take 3 min or less; those go past longer jobs that wait for a slot. While two or more
   share the machine they all drop to Low priority; the one left gets its own priority back. An exclusive run or a game
   test keeps its own priority; only what runs beside it drops.
+- Memory: the gate remembers the most memory each command used (5 GB until it has seen it) and starts a job only when that,
+  what the running jobs may still need, and minFreeGb all fit. Don't raise how much a script runs side by side without need.
+- Ended while waiting (Claude Code stops waiting shells when memory runs low): queue the same command again under the same
+  --session within 15 minutes and it gets its old place back.
 - Collisions are handled for you: every entry locks what it could collide on (a cargo or MSBuild build its
   output folder, anything else its git repo and that repo's cargo output folder). Builds into different folders
   run side by side. For parallel builds of one repo, give each its own output folder (a worktree, --target-dir).
@@ -471,13 +484,21 @@ agentMon build gate: how agents use it (agentmon-run guide prints this; it alway
   tell the user. Exit 3 = gave up (--wait-max).
 ";
 
-/// Runs a command to its end. Once a minute it adds up the CPU its process tree used, and marks the ticket stalled
-/// while that stays near zero (gate::StallWatch): the Queue page and gate.log show it, and this output says so.
+/// The most memory (MB) this job used at once.
+static PEAK_MB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Runs a command to its end, noting the memory it uses. Once a minute it adds up the CPU its process tree used, and
+/// marks the ticket stalled while that stays near zero (gate::StallWatch): the Queue page and gate.log show it, and this
+/// output says so.
 fn run_watched(c: &mut Command, ticket: Option<&Ticket>) -> std::io::Result<std::process::ExitStatus> {
     let Some(mut t) = ticket.cloned() else { return c.status() };
+    static TRACKED: std::sync::Once = std::sync::Once::new();
+    TRACKED.call_once(gate::track_children);
+    let me = std::process::id();
     let mut child = c.spawn()?;
     let mut watch = gate::StallWatch::default();
     let mut next = Instant::now() + Duration::from_secs(60);
+    let (mut look, mut saved) = (Instant::now() + Duration::from_secs(1), 0);
     let mark = |t: &mut Ticket, at: u64| {
         if t.path.exists() {
             t.stalled = at;
@@ -492,12 +513,21 @@ fn run_watched(c: &mut Command, ticket: Option<&Ticket>) -> std::io::Result<std:
             return Ok(s);
         }
         std::thread::sleep(Duration::from_millis(500));
+        if Instant::now() >= look {
+            look = Instant::now() + Duration::from_secs(5);
+            let mb = (gate::tree_gb(me, &live::processes()) * 1000.0) as u64;
+            let peak = PEAK_MB.fetch_max(mb, Relaxed).max(mb);
+            if peak > saved + 500 {
+                saved = peak;
+                gate::record_memory(&t, peak, false);
+            }
+        }
         if Instant::now() < next {
             continue;
         }
         next += Duration::from_secs(60);
         let procs = live::processes();
-        let cpu = gate::tree_cpu(child.id(), &procs, live::cpu_ms);
+        let cpu = gate::tree_cpu(me, &procs, live::cpu_ms);
         let stalled = watch.sample(&cpu);
         if stalled == (t.stalled != 0) {
             continue;
@@ -790,6 +820,10 @@ fn main() -> ExitCode {
             kind: mode.clone(), exclusive: o.exclusive, game_test: o.game_test, beside_game: o.beside_game, expect: o.expect, locks: o.locks.clone(), waiter: me,
             after_game: o.after_game, ..Default::default()
         };
+        if gate::reclaim(&t) {
+            eprintln!("agentmon-run: this job was ended while it waited; it gets its old place in line back");
+            gate::log(&format!("{} (\"{}\") gets its old place back", gate::ticket_id(&t), t.session));
+        }
         gate::write_ticket(&t);
         match wait_turn(&mut t, &o) {
             Err(CANCELED) => return canceled(),
@@ -832,7 +866,11 @@ fn main() -> ExitCode {
     if let Some(t) = ticket {
         gate::remove_ticket(&t.path);
         let secs = gate::now_ms().saturating_sub(t.started) / 1000;
-        gate::log(&format!("finished {}: exit {code} after {secs} s", gate::ticket_id(&t)));
+        let mb = PEAK_MB.load(Relaxed);
+        if mb > 0 {
+            gate::record_memory(&t, mb, true);
+        }
+        gate::log(&format!("finished {}: exit {code} after {secs} s, up to {:.1} GB", gate::ticket_id(&t), mb as f64 / 1000.0));
         if gate::overran(t.expect, secs * 1000) {
             let said = format!("took {secs} s, --takes said {} s", t.expect / 1000);
             eprintln!("agentmon-run: this job {said}; others plan by that number, so give a closer one next time");
