@@ -362,6 +362,20 @@ html.app .topbar { user-select: none; background: color-mix(in oklab, var(--bg) 
 .toast button { flex: none; height: 30px; padding: 0 12px; border-radius: 9px; background: var(--honey); color: var(--honey-ink); font-weight: 700; }
 @media (min-width: 821px) { .toast { bottom: 24px; } }
 
+/* Codex's newest pictures: small tiles, and one large */
+.pics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.pics button { padding: 0; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; background: var(--surface-2); aspect-ratio: 4 / 3; cursor: pointer; }
+.pics button:hover, .pics button:focus-visible { border-color: var(--ready); }
+.pics img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.viewer { max-width: calc(100vw - 24px); max-height: calc(100vh - 24px); margin: auto; padding: 12px; border: 1px solid var(--line-hi); border-radius: 22px; background: var(--surface); color: var(--fg); text-align: center; }
+.viewer::backdrop { background: rgba(0, 0, 0, 0.6); }
+.viewer img { display: block; max-width: 100%; max-height: calc(100vh - 160px); min-height: 80px; margin: auto; border-radius: 12px; }
+.viewer p { margin: 10px 4px; color: var(--fg-3); font-size: 13px; overflow-wrap: anywhere; }
+.viewer p b { display: block; color: var(--fg); }
+.viewer div { display: flex; gap: 10px; }
+.viewer button { flex: 1; padding: 8px 0; border: 1px solid var(--line-hi); border-radius: 12px; background: none; color: inherit; font: inherit; cursor: pointer; }
+.viewer button:hover { background: var(--surface-2); }
+
 /* About: Mote, the version, the page on GitHub */
 .about { width: 290px; margin: auto; padding: 18px 26px 20px; border: 1px solid var(--line-hi); border-radius: 22px; background: var(--surface); color: var(--fg); text-align: center; box-shadow: 0 18px 50px rgba(0, 0, 0, 0.45); }
 .about::backdrop { background: rgba(0, 0, 0, 0.45); }

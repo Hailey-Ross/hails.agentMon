@@ -22,6 +22,7 @@ mod history;
 mod live;
 #[allow(dead_code)] // shared with the bridge, which uses the rest
 mod mail;
+mod pictures;
 mod queue_stats;
 mod report;
 mod scan;
@@ -108,6 +109,8 @@ enum UserEvent {
     WebPush(String),
     /// The agents' mailbox for the Mail page: peers, pending, the audit log (JSON).
     Mail(String),
+    /// The newest pictures from Codex's work (JSON), for the Queue page.
+    Pictures(String),
     /// A short note for the page (the result of a queue action).
     Note(String),
     /// The window is fully covered (true) or can be seen again (false).
@@ -345,6 +348,13 @@ fn serve(req: &Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
     Response::builder().header(CONTENT_TYPE, mime).header("Cache-Control", "no-store").body(body).unwrap()
 }
 
+fn picture(id: &str) -> Response<Cow<'static, [u8]>> {
+    match pictures::open(id) {
+        Some((b, mime)) => Response::builder().header(CONTENT_TYPE, mime).header("Cache-Control", "no-store").body(Cow::Owned(b)).unwrap(),
+        None => Response::builder().status(StatusCode::NOT_FOUND).body(Cow::Borrowed(&b""[..])).unwrap(),
+    }
+}
+
 /// Opens a link from the page in the default browser (https only).
 fn open_external(url: &str) {
     if url.starts_with("https://") && !url.contains('"') {
@@ -434,7 +444,14 @@ fn main() {
                 json!({ "canSend": report::can_send(), "always": s["alwaysCrash"].as_bool().unwrap_or(false), "usage": s["usage"].as_bool().unwrap_or(false) })
             }
         ))
-        .with_custom_protocol("agentmon".into(), move |_id, req| serve(&req))
+        .with_asynchronous_custom_protocol("agentmon".into(), move |_id, req, answer| match req.uri().path().strip_prefix("/pic/") {
+            // Large files from any drive: read off the window's thread.
+            Some(id) => {
+                let id = id.to_string();
+                thread::spawn(move || answer.respond(picture(&id)));
+            }
+            None => answer.respond(serve(&req)),
+        })
         .with_ipc_handler(move |req: Request<String>| {
             let msg = req.body().as_str();
             let ev = match msg {
@@ -495,6 +512,12 @@ fn main() {
                             }
                             let alive = |pid: u32, started: u64| live::started_ms(pid) == Some(started);
                             let _ = p.send_event(UserEvent::Mail(mail::overview(alive, 400).to_string()));
+                        });
+                        None
+                    } else if m == "pictures" {
+                        let p = ipc_proxy.clone();
+                        thread::spawn(move || {
+                            let _ = p.send_event(UserEvent::Pictures(pictures::recent(&gate::dir()).to_string()));
                         });
                         None
                     } else if let Some(id) = m.strip_prefix("read:") {
@@ -615,6 +638,7 @@ fn main() {
                 save_at = Some(Instant::now() + SAVE_DELAY);
             }
             Event::UserEvent(UserEvent::Mail(s)) => js(format!("window.agentMonMail && window.agentMonMail({s})")),
+            Event::UserEvent(UserEvent::Pictures(s)) => js(format!("window.agentMonPictures && window.agentMonPictures({s})")),
             Event::UserEvent(UserEvent::WebPush(s)) => js(format!("window.agentMonWebPush && window.agentMonWebPush({s})")),
             Event::UserEvent(UserEvent::Transcript(r)) => js(format!("window.agentMonTranscript && window.agentMonTranscript({r})")),
             Event::UserEvent(UserEvent::History(h)) => js(format!("window.agentMonHistory && window.agentMonHistory({h})")),

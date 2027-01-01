@@ -210,6 +210,14 @@ fn auto_locks(cmd: &[String], cwd: &str, target_env: Option<String>) -> Vec<Stri
     l.extend(env_target.map(|d| format!("out:{}", norm(&d))).or_else(|| cargo_out(base)));
     l
 }
+/// The automatic locks of an entry; for a batch, of every command in it.
+fn job_locks(batch: bool, cmd: &[String], cwd: &str, target_env: Option<String>) -> Vec<String> {
+    if !batch {
+        return auto_locks(cmd, cwd, target_env);
+    }
+    cmd.chunks(1).flat_map(|c| auto_locks(c, cwd, target_env.clone())).collect()
+}
+
 fn snapshot() -> (Vec<live::Proc>, Vec<Ticket>) {
     let procs = live::processes();
     let tickets = {
@@ -253,6 +261,8 @@ fn wait_turn(ticket: &mut Ticket, opts: &Opts) -> Result<(), u8> {
     let began = Instant::now();
     let (mut last_note, mut last_print) = (String::new(), Instant::now() - Duration::from_secs(60));
     let mut clear_since: Option<Instant> = None;
+    // Seconds spent on each reason to wait, for the log.
+    let (mut held, mut tick) = (HashMap::<&str, f64>::new(), Instant::now());
     loop {
         std::thread::sleep(Duration::from_millis(1000));
         if !still_mine(ticket) {
@@ -280,6 +290,8 @@ fn wait_turn(ticket: &mut Ticket, opts: &Opts) -> Result<(), u8> {
         if yields { clear_since.get_or_insert_with(Instant::now); } else { clear_since = None; }
         let yields = clear_since.is_some_and(|c| c.elapsed() < Duration::from_secs(10));
         if let Some(g) = game.as_deref().filter(|_| ticket.after_game) {
+            *held.entry("the user's game").or_default() += tick.elapsed().as_secs_f64();
+            tick = Instant::now();
             let note = format!("waiting for {g} to end; keeps its place and takes the next free slot after the game");
             if note != last_note || last_print.elapsed() > Duration::from_secs(300) {
                 eprintln!("agentmon-run: {note}");
@@ -294,7 +306,10 @@ fn wait_turn(ticket: &mut Ticket, opts: &Opts) -> Result<(), u8> {
             continue;
         }
         let spare = gate::spare_place(ticket, &tickets, &cfg, &m, jobs, game.is_some(), &usual, &passes, now);
-        let turn = (ahead == 0 || spare) && !yields;
+        let beside_next = |tickets: &[Ticket], procs: &[live::Proc], m: &gate::Machine, passes: &HashMap<String, usize>| {
+            gate::beside_next(ticket, tickets, game.is_some(), &usual, passes, now) && gate::game_fits_beside(ticket, m, &cfg, tickets, procs)
+        };
+        let turn = (ahead == 0 || spare || beside_next(&tickets, &procs, &m, &passes)) && !yields;
         let peak = if turn && jobs > 0 { gate::at_peak(&m, ticket, &tickets, &procs) } else { m };
         if turn && gate::admissible(ticket, &tickets, &cfg, &peak, jobs, gate::last_admit(), now, &usual) {
             // One admission at a time across all runners.
@@ -310,8 +325,9 @@ fn wait_turn(ticket: &mut Ticket, opts: &Opts) -> Result<(), u8> {
                 // A short job may use a free slot while an exclusive entry or game test waits for the running ones to finish.
                 let fits = gate::fits_ahead(ticket, &tickets, game.is_some(), &usual, now);
                 // Starting ahead of one any other way uses up one of the few passes it gives.
-                let past = if fits { None } else { gate::can_pass(ticket, &tickets, game.is_some(), &usual, &passes) };
-                let first = gate::line_ahead(ticket, &tickets, game.is_some(), &usual, &passes, now) == 0 || gate::spare_place(ticket, &tickets, &cfg, &m, jobs, game.is_some(), &usual, &passes, now);
+                let beside = gate::beside_next(ticket, &tickets, game.is_some(), &usual, &passes, now) && gate::game_fits_beside(ticket, &gate::machine(), &cfg, &tickets, &procs);
+                let past = if fits || beside { None } else { gate::can_pass(ticket, &tickets, game.is_some(), &usual, &passes) };
+                let first = beside || gate::line_ahead(ticket, &tickets, game.is_some(), &usual, &passes, now) == 0 || gate::spare_place(ticket, &tickets, &cfg, &m, jobs, game.is_some(), &usual, &passes, now);
                 let peak = gate::at_peak(&gate::machine(), ticket, &tickets, &procs);
                 if !first || !gate::admissible(ticket, &tickets, &cfg, &peak, jobs, gate::last_admit(), now, &usual) {
                     continue;
@@ -339,7 +355,7 @@ fn wait_turn(ticket: &mut Ticket, opts: &Opts) -> Result<(), u8> {
                 }
                 gate::save_whole(&gate::last_admit_file(), now.to_string());
                 drop(lock);
-                gate::log(&format!("started {} ({}{} \"{}\") after {} s in line, {:.1} GB free", gate::ticket_id(ticket), ticket.kind, if ticket.exclusive { ", exclusive" } else if ticket.game_test { ", game test" } else { "" }, ticket.session, now.saturating_sub(ticket.created) / 1000, m.free_gb));
+                gate::log(&format!("started {} ({}{} \"{}\") after {} s in line, {:.1} GB free{}", gate::ticket_id(ticket), ticket.kind, if ticket.exclusive { ", exclusive" } else if ticket.game_test { ", game test" } else { "" }, ticket.session, now.saturating_sub(ticket.created) / 1000, m.free_gb, held_by(&held)));
                 let kind = match ticket.kind.as_str() { "hold" => "gate.holds", "batch" => "gate.batches", _ => "gate.jobs" };
                 for (name, on) in [(kind, true), ("gate.jobs.exclusive", ticket.exclusive), ("gate.jobs.after_game", ticket.after_game)] {
                     if on {
@@ -359,8 +375,8 @@ fn wait_turn(ticket: &mut Ticket, opts: &Opts) -> Result<(), u8> {
             }
             continue;
         }
-        let why = if let Some(x) = tickets.iter().find(|t| t.running && t.exclusive) {
-            format!("\"{}\" runs exclusive (has run {} min)", x.session, now.saturating_sub(x.started) / 60_000)
+        let (mut by, why) = if let Some(x) = tickets.iter().find(|t| t.running && t.exclusive) {
+            ("an exclusive run", format!("\"{}\" runs exclusive (has run {} min)", x.session, now.saturating_sub(x.started) / 60_000))
         } else if let Some(g) = running.iter().find(|t| t.game_test) {
             let why = if !gate::companion(ticket, g) {
                 "only one job that is a plain compile or unit test (or has --beside-game) may run beside it".to_string()
@@ -369,17 +385,17 @@ fn wait_turn(ticket: &mut Ticket, opts: &Opts) -> Result<(), u8> {
             } else {
                 format!("the shortest suitable job goes beside it first, once enough memory is free (now {:.1} GB)", m.free_gb)
             };
-            format!("\"{}\" runs a game test (has run {} min): {why}", g.session, now.saturating_sub(g.started) / 60_000)
+            ("a game test", format!("\"{}\" runs a game test (has run {} min): {why}", g.session, now.saturating_sub(g.started) / 60_000))
         } else if ticket.exclusive && jobs > 0 {
-            format!("waiting for the machine to clear ({jobs} running)")
+            ("a clear machine", format!("waiting for the machine to clear ({jobs} running)"))
         } else if let Some((t, l)) = tickets.iter().filter(|t| t.running).find_map(|t| t.locks.iter().find(|l| ticket.locks.contains(l)).map(|l| (t, l))) {
-            format!("\"{}\" is using {}", t.session, l.strip_prefix("out:").map(|o| format!("the build folder {o}")).unwrap_or_else(|| l.clone()))
+            ("a lock", format!("\"{}\" is using {}", t.session, l.strip_prefix("out:").map(|o| format!("the build folder {o}")).unwrap_or_else(|| l.clone())))
         } else if ticket.game_test && jobs > 0 {
-            format!("a game test starts alone, or beside one compile or unit test job with {:.0} GB free ({jobs} running, now {:.1} GB)", cfg.min_free_gb + gate::GAME_GB, m.free_gb)
+            ("a clear machine", format!("a game test starts alone, or beside one compile or unit test job with {:.0} GB free ({jobs} running, now {:.1} GB)", cfg.min_free_gb + gate::GAME_GB, m.free_gb))
         } else if turn && jobs > 0 && peak.free_gb < cfg.min_free_gb {
-            format!("not enough memory: {:.1} GB free, but this job and the {jobs} running may still need {:.1} GB, and {:.0} GB stay free", m.free_gb, m.free_gb - peak.free_gb, cfg.min_free_gb)
+            ("memory", format!("not enough memory: {:.1} GB free, but this job and the {jobs} running may still need {:.1} GB, and {:.0} GB stay free", m.free_gb, m.free_gb - peak.free_gb, cfg.min_free_gb))
         } else {
-            format!("{jobs} heavy job{} running, CPU {load:.0}%, {:.1} GB free", if jobs == 1 { "" } else { "s" }, m.free_gb)
+            (if ahead > 0 { "the line" } else { "a slot" }, format!("{jobs} heavy job{} running, CPU {load:.0}%, {:.1} GB free", if jobs == 1 { "" } else { "s" }, m.free_gb))
         };
         let mut note = if ahead > 0 { format!("waiting for a slot: {} in line; {why}", ordinal(ahead + 1)) } else { format!("waiting for a slot: next in line; {why}") };
         let plan = gate::forecast(&tickets, (gate::slots(&cfg, &m), cfg.short_slots), &usual, game.is_some(), &passes, now);
@@ -393,10 +409,13 @@ fn wait_turn(ticket: &mut Ticket, opts: &Opts) -> Result<(), u8> {
         let mut line: Vec<&Ticket> = tickets.iter().filter(|t| !t.running && !gate::parked(t, game.is_some())).collect();
         line.sort_by_key(|t| gate::order(t));
         if let Some(x) = line.first().filter(|x| gate::is_test(x) && x.path != ticket.path) {
+            if by == "the line" { by = "a test that waits first"; }
             let took = plan.get(&x.path).and_then(|p| Some(p.1? - p.0?)).map(|d| format!(", usually {}", about(d))).unwrap_or_default();
             let takes = if x.exclusive { "takes every slot" } else { "leaves room for one compile or unit test job" };
             note += &format!("; the {} by \"{}\" is next and {takes}{took}; up to {} short jobs go before it", test_name(x), x.session, gate::PASSES);
         }
+        *held.entry(by).or_default() += tick.elapsed().as_secs_f64();
+        tick = Instant::now();
         // Reprint when the reason changes, not when only the numbers in it move.
         let key: String = note.chars().filter(|c| !c.is_ascii_digit() && *c != '.').collect();
         if key != last_note || last_print.elapsed() > Duration::from_secs(60) {
@@ -417,6 +436,16 @@ fn wait_turn(ticket: &mut Ticket, opts: &Opts) -> Result<(), u8> {
             return Err(3);
         }
     }
+}
+
+/// What kept a job waiting, longest first; nothing for a wait under a minute.
+fn held_by(held: &HashMap<&str, f64>) -> String {
+    if held.values().sum::<f64>() < 60.0 {
+        return String::new();
+    }
+    let mut by: Vec<_> = held.iter().filter(|(_, s)| **s >= 5.0).collect();
+    by.sort_by(|a, b| b.1.total_cmp(a.1));
+    format!("; waited for {}", by.iter().map(|(k, s)| format!("{k} {s:.0} s")).collect::<Vec<_>>().join(", "))
 }
 
 fn test_name(t: &Ticket) -> &'static str {
@@ -456,6 +485,7 @@ agentMon build gate: how agents use it (agentmon-run guide prints this; it alway
   plain compile or unit test (cargo build / check / clippy / test, go build / vet / test, gradle assemble / compile /
   unit tests, tsc, msbuild, cmake --build, ninja), the shortest one first. It needs memory free for the game. For run
   and batch, not hold.
+  While it waits for its turn, one such job behind it may start already.
   Up to two short jobs queued behind either go first (3 min or less, none that shares its lock), plus any known to
   finish before it could start.
 - agentmon-run exclusive-now --session NAME: your running game test started compiling shaders after all. Nothing new
@@ -608,7 +638,7 @@ fn main() -> ExitCode {
     }
     // Every entry locks what it could collide on, unless `--lock none` says it is safe beside anything.
     if !no_auto && matches!(mode.as_str(), "run" | "batch" | "hold") {
-        for l in auto_locks(&cmd, &cwd, std::env::var("CARGO_TARGET_DIR").ok()) {
+        for l in job_locks(mode == "batch", &cmd, &cwd, std::env::var("CARGO_TARGET_DIR").ok()) {
             if !o.locks.contains(&l) {
                 o.locks.push(l);
             }
@@ -715,13 +745,15 @@ fn main() -> ExitCode {
             }
             for t in list {
                 let state = if t.running { "running" } else { "waiting" };
+                let user = tickets.iter().find(|r| !t.running && r.running && r.locks.iter().any(|l| t.locks.contains(l)));
+                let blocked = user.map(|r| format!("\"{}\" uses the same files", r.session)).unwrap_or_default();
                 let (s, e) = plan.get(&t.path).copied().unwrap_or((None, None));
                 let when = match (t.running, s, e) {
                     (true, _, Some(e)) => format!("ends in {}", about(e.saturating_sub(now))),
                     (false, Some(s), _) => format!("starts in {}", about(s.saturating_sub(now))),
                     _ => String::new(),
                 };
-                let extra = [if t.stalled != 0 { "STALLED: almost no CPU for 10+ min" } else { "" }, if t.exclusive { "exclusive" } else if t.game_test { "game test" } else { "" }, if t.beside_game { "beside a game test" } else { "" }, if t.locks.is_empty() { "" } else { "locked" }, if t.after_game { "after game" } else { "" }, when.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(", ");
+                let extra = [if t.stalled != 0 { "STALLED: almost no CPU for 10+ min" } else { "" }, if t.exclusive { "exclusive" } else if t.game_test { "game test" } else { "" }, if t.beside_game { "beside a game test" } else { "" }, blocked.as_str(), if t.after_game { "after game" } else { "" }, when.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(", ");
                 println!("{state:8} {:6} {:24} {}{}", t.kind, t.session, t.cmd, if extra.is_empty() { String::new() } else { format!("  ({extra})") });
             }
             return ExitCode::SUCCESS;
@@ -840,8 +872,9 @@ fn main() -> ExitCode {
     let code = if mode == "batch" {
         let mut first_fail = 0u8;
         for (n, c) in cmd.iter().enumerate() {
+            // Asking uses the cancel up.
             if stopped() {
-                break;
+                return canceled();
             }
             eprintln!("agentmon-run: [{}/{}] {c}", n + 1, cmd.len());
             // As typed: cmd reads its own command line, so the usual argument quoting (\") would reach the command.
@@ -915,7 +948,9 @@ mod tests {
         // Another output folder: its own lock, so the two builds can run side by side.
         let other = format!("out:{}", norm(&root.join("t2")));
         assert_eq!(auto_locks(&s(&["cargo", "build", "--target-dir", "..\\..\\..\\t2"]), &a, None), vec![other.clone()]);
-        assert_eq!(auto_locks(&s(&["cargo", "build"]), &a, Some(root.join("t2").display().to_string())), vec![other]);
+        assert_eq!(auto_locks(&s(&["cargo", "build"]), &a, Some(root.join("t2").display().to_string())), vec![other.clone()]);
+        // A batch: the folders of all its commands.
+        assert_eq!(job_locks(true, &s(&["cargo build", "cargo build --target-dir ..\\..\\..\\t2"]), &a, None), vec![out.clone(), other]);
         // A folder with a space stays whole: as its own argument, and quoted inside one command string.
         let spaced = "out:k:\\vs-code output\\vi\\port-launcher-rs".to_string();
         assert_eq!(auto_locks(&s(&["cargo", "test", "-j", "4", "--target-dir", "K:/VS-Code Output/VI/port-launcher-rs"]), &a, None), vec![spaced.clone()]);

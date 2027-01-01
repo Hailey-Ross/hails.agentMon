@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 /// A job whose process died is tried once more, then given up.
 const TRIES: u64 = 2;
-/// With Codex at its limit the list rests this long before the next try.
+/// How long the list rests with Codex at its limit, or one job whose project used up its share.
 const REST_MS: u64 = 30 * 60_000;
 
 fn folder(dir: &Path) -> PathBuf {
@@ -23,22 +23,29 @@ fn read(path: &Path) -> Option<Value> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
+const SHARING_VIOLATION: i32 = 32;
+
 fn lock_file(folder: &Path) -> PathBuf {
     folder.join(".codex-job.lock")
 }
 
-/// Keeps a Blender folder for one job; None while another has it. Windows drops the file with the handle, also after a crash.
+/// Keeps a Blender folder for one job; see `taken` for the error while another has it. Windows drops the file with the handle, also after a crash.
 #[allow(dead_code)] // used by agentmon-mcp
-pub fn take_folder(folder: &Path) -> Option<std::fs::File> {
+pub fn take_folder(folder: &Path) -> std::io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     const DELETE_ON_CLOSE: u32 = 0x0400_0000;
-    std::fs::OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).custom_flags(DELETE_ON_CLOSE).open(lock_file(folder)).ok()
+    std::fs::OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).custom_flags(DELETE_ON_CLOSE).open(lock_file(folder))
 }
 
-/// Whether a job could start now: a Blender job waits for the one that works in its folder.
-fn free(job: &Value) -> bool {
-    const SHARING_VIOLATION: i32 = 32;
-    job["blender"].as_str().is_none_or(|f| std::fs::File::open(lock_file(Path::new(f))).err().and_then(|e| e.raw_os_error()) != Some(SHARING_VIOLATION))
+/// Another job has the folder, as opposed to one that cannot be written.
+pub fn taken(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(SHARING_VIOLATION)
+}
+
+/// Whether a job could start now: it does not rest, and a Blender job waits for the one that works in its folder.
+fn free(job: &Value, now: u64) -> bool {
+    job["notBefore"].as_u64().is_none_or(|t| now >= t)
+        && job["blender"].as_str().is_none_or(|f| !std::fs::File::open(lock_file(Path::new(f))).is_err_and(|e| taken(&e)))
 }
 
 /// Puts a job on the list and returns its id.
@@ -90,6 +97,13 @@ impl Claim {
         let _ = std::fs::rename(&self.path, &self.back);
     }
 
+    /// Its project used up its share: only this job rests, the others go on.
+    pub fn rest(mut self) {
+        self.job["notBefore"] = json!(gate::now_ms() + REST_MS);
+        gate::save_whole(&self.path, self.job.to_string());
+        self.back();
+    }
+
     /// Codex is at its limit: the job goes back, and the list rests for a while.
     pub fn later(self, dir: &Path) {
         self.back();
@@ -99,7 +113,8 @@ impl Claim {
 
 /// The oldest waiting job, now this process's. The rename lets only one process have it.
 pub fn claim(dir: &Path) -> Option<Claim> {
-    list(dir).into_iter().filter(free).find_map(|job| {
+    let now = gate::now_ms();
+    list(dir).into_iter().filter(|j| free(j, now)).find_map(|job| {
         let id = job["id"].as_str()?.to_string();
         let back = folder(dir).join(format!("{id}.json"));
         let path = folder(dir).join(format!("{id}.run-{}", std::process::id()));
@@ -140,7 +155,7 @@ pub fn due(dir: &Path, now: u64) -> bool {
         }
     });
     let resting = std::fs::read_to_string(hold(dir)).ok().and_then(|t| t.trim().parse::<u64>().ok()).is_some_and(|t| now < t);
-    !resting && list(dir).iter().any(free) && codex_queue::has_room(dir)
+    !resting && list(dir).iter().any(|j| free(j, now)) && codex_queue::has_room(dir)
 }
 
 /// What the page shows: never the brief or the paths.
@@ -196,7 +211,8 @@ mod tests {
         }
         put(&dir, "c", 3);
         let lock = take_folder(&project).unwrap();
-        assert!(take_folder(&project).is_none());
+        assert!(taken(&take_folder(&project).unwrap_err()));
+        assert!(!taken(&take_folder(&dir.join("missing")).unwrap_err()));
         assert_eq!(claim(&dir).unwrap().job["id"], "c", "the others wait for the folder");
         assert!(!due(&dir, gate::now_ms()));
         drop(lock);
@@ -212,6 +228,20 @@ mod tests {
         assert!(due(&dir, gate::now_ms()));
         claim(&dir).unwrap().later(&dir);
         assert_eq!(list(&dir).len(), 1);
+        assert!(!due(&dir, gate::now_ms()));
+        assert!(due(&dir, gate::now_ms() + REST_MS + 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_job_past_its_share_rests_alone() {
+        let dir = place("share");
+        put(&dir, "a", 1);
+        put(&dir, "b", 2);
+        claim(&dir).unwrap().rest();
+        assert_eq!(list(&dir).len(), 2);
+        assert!(due(&dir, gate::now_ms()));
+        assert_eq!(claim(&dir).unwrap().job["id"], "b");
         assert!(!due(&dir, gate::now_ms()));
         assert!(due(&dir, gate::now_ms() + REST_MS + 1));
         let _ = std::fs::remove_dir_all(&dir);

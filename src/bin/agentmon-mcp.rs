@@ -864,7 +864,8 @@ fn todo_next() -> i32 {
         return code;
     }
     if code == 3 {
-        claim.later(&dir);
+        // Past its project's share, only this job waits.
+        if codex_limit(gate::now_ms()).is_some() { claim.later(&dir) } else { claim.rest() }
         return 3;
     }
     let id = claim.job["id"].as_str().unwrap_or("").to_string();
@@ -916,7 +917,11 @@ fn run_ask(ask: &Ask) -> i32 {
         let _ = std::fs::create_dir_all(repo);
     }
     let _folder = match ask.blender.then(|| codex_todo::take_folder(std::path::Path::new(repo))) {
-        Some(None) => {
+        Some(Err(e)) if !codex_todo::taken(&e) => {
+            eprintln!("research: not started: cannot write in {repo}: {e}");
+            return 1;
+        }
+        Some(Err(_)) => {
             eprintln!("research: not started: another Codex job works in {repo}. With --later this one waits for it.");
             return FOLDER_BUSY;
         }

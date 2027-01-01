@@ -196,7 +196,7 @@ fn read_memory() -> serde_json::Map<String, Value> {
 #[allow(dead_code)]
 pub fn record_memory(t: &Ticket, mb: u64, finished: bool) {
     let mut map = read_memory();
-    for key in [Some(duration_key(&t.cmd)), family(t)].into_iter().flatten() {
+    for key in [Some(duration_key(t)), family(t)].into_iter().flatten() {
         learn(&mut map, key, mb, finished, now_ms());
     }
     save_whole(&memory_file(), Value::Object(map).to_string());
@@ -221,7 +221,7 @@ fn need_gb(t: &Ticket, memory: &serde_json::Map<String, Value>) -> f64 {
         return 0.0;
     }
     let known = |k: &str| memory.get(k).and_then(|r| r["mb"].as_f64()).map(|mb| mb / 1000.0);
-    let need = known(&duration_key(&t.cmd)).or_else(|| known(&family(t)?)).unwrap_or(UNKNOWN_GB);
+    let need = known(&duration_key(t)).or_else(|| known(&family(t)?)).or_else(|| known(&command_key(&t.cmd))).unwrap_or(UNKNOWN_GB);
     // Gradle works in a daemon outside the job's own processes, so what was measured is too low.
     if t.cmd.to_lowercase().contains("gradle") { need.max(UNKNOWN_GB) } else { need }
 }
@@ -421,8 +421,15 @@ fn read_durations() -> serde_json::Map<String, Value> {
     })
 }
 
-fn duration_key(cmd: &str) -> String {
+/// What was remembered up to 0.2.0: the command alone, so one shared by two repos mixed their numbers.
+fn command_key(cmd: &str) -> String {
     cmd.trim().to_lowercase().chars().take(240).collect()
+}
+
+/// A command and the folder it runs in.
+fn duration_key(t: &Ticket) -> String {
+    let cmd = command_key(&t.cmd);
+    if t.cwd.is_empty() { cmd } else { format!("{cmd} @{}", t.cwd.to_lowercase().replace('\\', "/").trim_end_matches('/')) }
 }
 
 const MAX_DURATIONS: usize = 800;
@@ -450,7 +457,7 @@ fn family(t: &Ticket) -> Option<String> {
 #[allow(dead_code)]
 pub fn record_duration(t: &Ticket, secs: u64) {
     let mut map = read_durations();
-    remember(&mut map, duration_key(&t.cmd), secs, now_ms());
+    remember(&mut map, duration_key(t), secs, now_ms());
     if let Some(f) = family(t) {
         remember(&mut map, f, secs, now_ms());
     }
@@ -503,7 +510,7 @@ pub fn forecast(tickets: &[Ticket], (slots, short_slots): (usize, usize), usual:
         out.insert(t.path.clone(), (Some(t.started), end));
         busy.push((t.started, end, *t));
     }
-    let fits = |t: &Ticket, x: &Ticket| !is_test(t) && fits_before(took(t), ready_at(x, &running, usual, now), now);
+    let fits = |t: &Ticket, x: &Ticket| !is_test(t) && (fits_before(took(t), ready_at(x, &running, usual, now), now) || beside_next(t, tickets, gaming, usual, passes, now));
     let mut line: Vec<&Ticket> = tickets.iter().filter(|t| !t.running && !parked(t, gaming)).collect();
     line.sort_by_key(|t| order(t));
     // Beside a running game test: the jobs that suit it, one at a time, shortest first. Only the first when nobody knows
@@ -590,7 +597,8 @@ pub fn forecast(tickets: &[Ticket], (slots, short_slots): (usize, usize), usual:
 
 /// A command's usual run time in ms if it has run before, else what the agent said it takes, else that of work like it.
 pub fn usual_ms(t: &Ticket, usual: &HashMap<String, u64>) -> Option<u64> {
-    usual.get(&duration_key(&t.cmd)).map(|s| s * 1000).or((t.expect > 0).then_some(t.expect)).or_else(|| usual.get(&family(t)?).map(|s| s * 1000))
+    let known = |k: &str| usual.get(k).map(|s| s * 1000);
+    known(&duration_key(t)).or((t.expect > 0).then_some(t.expect)).or_else(|| known(&family(t)?)).or_else(|| known(&command_key(&t.cmd)))
 }
 
 /// Whether `t` is known to be short. A running one that takes longer after all no longer counts.
@@ -877,6 +885,29 @@ pub fn companions<'a>(tickets: &'a [Ticket], gaming: bool, usual: &HashMap<Strin
 pub fn line_ahead(me: &Ticket, tickets: &[Ticket], gaming: bool, usual: &HashMap<String, u64>, passes: &HashMap<String, usize>, now: u64) -> usize {
     let beside = companions(tickets, gaming, usual, passes, now).iter().position(|c| c.path == me.path);
     beside.unwrap_or_else(|| ahead_of(me, tickets, gaming, fits_ahead(me, tickets, gaming, usual, now), usual, passes))
+}
+
+/// Whether `me` may start while the game tests ahead of it still wait for other jobs: it suits every one of them, and no
+/// job that does runs yet, so they start beside it no later than without it. One at a time, in line order.
+#[allow(dead_code)]
+pub fn beside_next(me: &Ticket, tickets: &[Ticket], gaming: bool, usual: &HashMap<String, u64>, passes: &HashMap<String, usize>, now: u64) -> bool {
+    let tests = exclusives_before(me, tickets, gaming);
+    let Some(first) = tests.iter().min_by_key(|t| order(t)) else { return false };
+    let suits = |t: &Ticket| tests.iter().any(|x| companion(t, x));
+    let mut running = tickets.iter().filter(|t| t.running).peekable();
+    if me.running || running.peek().is_none() || running.any(|t| is_test(t) || suits(t)) || !tests.iter().all(|x| !x.exclusive && companion(me, x)) {
+        return false;
+    }
+    // What the tests hold back holds nobody up, unless it shares a lock with `me`.
+    let rest: Vec<Ticket> = tickets.iter().filter(|t| t.running || (!is_test(t) && (before(t, first) || suits(t) || shares_lock(t, me)))).cloned().collect();
+    line_ahead(me, &rest, gaming, usual, passes, now) == 0
+}
+
+/// Whether the memory a game test needs beside another job is still there with `me` running, once the jobs that run now ended.
+#[allow(dead_code)]
+pub fn game_fits_beside(me: &Ticket, m: &Machine, cfg: &Config, tickets: &[Ticket], procs: &[Proc]) -> bool {
+    let freed: f64 = tickets.iter().filter(|t| t.running && t.kind != "hold").map(|t| tree_gb(t.pid, procs)).sum();
+    m.free_gb + freed - need_gb(me, &read_memory()) >= cfg.min_free_gb + GAME_GB
 }
 
 /// Whether exclusive entry or game test `me` still has a short job to let past (one that nothing else holds up) before it takes
@@ -2691,6 +2722,56 @@ mod tests {
         // While an unsuitable job runs, a job that ends before it still goes first.
         let line = [script.clone(), game.clone(), short];
         assert_eq!(ahead(&line, PASSES), 0);
+    }
+
+    #[test]
+    fn a_suitable_job_starts_while_a_game_test_waits() {
+        let job = |name: &str, cmd: &str, created: u64, lock: &str| Ticket {
+            path: PathBuf::from(name), cmd: cmd.into(), created, place: created, kind: "run".into(), locks: vec![lock.into()], ..Default::default()
+        };
+        let script = Ticket { running: true, started: NOW - 60_000, ..job("script", "pwsh long.ps1", 1, "s") };
+        let long = |name: &str, created: u64, lock: &str| job(name, "cargo test", created, lock);
+        let usual: HashMap<String, u64> = [("pwsh long.ps1", 600), ("cargo test", 1200)].iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        let none = HashMap::new();
+        let next = |l: &[Ticket], n: &str| beside_next(l.iter().find(|t| t.path == Path::new(n)).unwrap(), l, false, &usual, &none, NOW);
+        let line = vec![script.clone(), game_test("g", 2), job("plain", "pwsh other.ps1", 3, "p"), long("a", 4, "a"), long("b", 5, "b")];
+        assert!(next(&line, "a"), "past the test and the script stuck behind it");
+        assert!(!next(&line, "b"), "one at a time");
+        assert!(!next(&line, "plain"), "does not suit a game test");
+        let f = forecast(&line, (3, 0), &usual, false, &none, NOW);
+        assert_eq!(f[Path::new("a")].0, Some(NOW));
+        assert_eq!(f[Path::new("g")].0, Some(NOW + 540_000), "the test starts when the script ends, as before");
+
+        let mut on = line.clone();
+        on[3].running = true;
+        on[3].started = NOW;
+        assert!(!next(&on, "b"), "a second one would keep the test out");
+        let mut alone = line.clone();
+        alone.remove(0);
+        assert!(!next(&alone, "a"), "nothing keeps the test out: it goes first");
+        let mut same = line.clone();
+        same[1].locks = vec!["a".into()];
+        assert!(!next(&same, "a"), "shares the test's lock");
+        assert!(next(&same, "b"));
+        let mut excl = line.clone();
+        excl.push(Ticket { exclusive: true, ..job("x", "bench", 2, "x") });
+        assert!(!next(&excl, "a"), "never past an exclusive run");
+        let mut first = line;
+        first.push(job("early", "pwsh early.ps1", 1, "e"));
+        assert!(!next(&first, "a"), "a job ahead of the test keeps its turn");
+    }
+
+    #[test]
+    fn one_command_in_two_repos_keeps_two_estimates() {
+        let t = |cwd: &str| Ticket { cmd: "go test ./...".into(), cwd: cwd.into(), kind: "run".into(), locks: vec![cwd.to_lowercase()], ..Default::default() };
+        let (small, big) = (t(r"F:\Small"), t(r"F:\Big"));
+        let mut usual = HashMap::from([(duration_key(&small), 7), (duration_key(&big), 900)]);
+        assert_eq!((usual_ms(&small, &usual), usual_ms(&big, &usual)), (Some(7_000), Some(900_000)));
+        assert_eq!(duration_key(&small), duration_key(&t("f:/small/")));
+        usual.remove(&duration_key(&big));
+        assert_eq!(usual_ms(&big, &usual), None);
+        usual.insert("go test ./...".into(), 24);
+        assert_eq!(usual_ms(&big, &usual), Some(24_000), "what was remembered before still helps");
     }
 
     #[test]

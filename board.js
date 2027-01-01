@@ -1566,6 +1566,49 @@
     post('mail');
   }
 
+  // ---------- Codex's newest pictures (asked from the app; on this PC only) ----------
+  let pics = [], picsAt = 0;
+  const thumbs = new Map();
+  function wantPics() {
+    if (Date.now() - picsAt < 20000) return;
+    picsAt = Date.now();
+    post('pictures');
+  }
+  const thumbImg = (id) => (thumbs.get(id) ? `<img alt="" src="${thumbs.get(id)}">` : '');
+  // Renders are large: one at a time is read and only a small copy is kept.
+  let thumbing = false;
+  async function makeThumbs() {
+    if (thumbing) return;
+    thumbing = true;
+    for (let p; (p = pics.find((x) => !thumbs.has(x.id)));) {
+      let url = '';
+      try {
+        const r = await fetch('/pic/' + p.id);
+        if (r.ok) {
+          const bmp = await createImageBitmap(await r.blob(), { resizeWidth: 320, resizeQuality: 'medium' });
+          const cv = new OffscreenCanvas(bmp.width, bmp.height);
+          cv.getContext('2d').drawImage(bmp, 0, 0);
+          bmp.close();
+          url = URL.createObjectURL(await cv.convertToBlob({ type: 'image/webp', quality: 0.8 }));
+        }
+      } catch { /* half written, or no picture: it stays an empty tile */ }
+      thumbs.set(p.id, url);
+      const tile = url && document.querySelector(`[data-pic="${p.id}"]`);
+      if (tile) tile.innerHTML = thumbImg(p.id);
+    }
+    thumbing = false;
+  }
+  window.agentMonPictures = (list) => {
+    pics = list;
+    const now = new Set(list.map((p) => p.id));
+    for (const [id, url] of thumbs) if (!now.has(id)) { if (url) URL.revokeObjectURL(url); thumbs.delete(id); }
+    if (route().v === 'queue') render(true);
+    makeThumbs();
+  };
+  const picName = (p) => p.folder + (p.name ? ' / ' + p.name : '');
+  const picsCard = () => (pics.length ? card('cx-pics', '', 'Recent pictures', null, '', `<div class="pics">${pics.slice(0, 9).map((p) =>
+    `<button data-key="pic-${p.id}" data-pic="${p.id}" title="${esc(picName(p))}" aria-label="${esc(picName(p))}">${thumbImg(p.id)}</button>`).join('')}</div>`) : '');
+
   // ---------- views ----------
   const views = {
     home(st) {
@@ -1718,8 +1761,8 @@
       const p = gateParts(st);
       const cx = codexQueue(st);
       const pick = (id, name, on, wait) => `<button class="lane-tab ${id}" data-lane="${id}" aria-pressed="${lane === id}"><b>${name}</b><span>${on} working · ${wait} waiting</span></button>`;
-      const head = `<div class="head"><h1>Orchestration queue</h1></div>${cx ? `<div class="lane-tabs" data-key="lane-tabs">${pick('claude', 'This PC', p ? p.g.jobs.length : 0, p ? p.g.waiting.length : 0)}${pick('codex', 'Codex', (st.codex.jobs || []).length, (st.codex.waiting || []).length)}</div>` : ''}`;
-      const lanes = (claude) => `<div class="lanes${cx ? ' two show-' + lane : ''}"><section class="lane claude" data-key="lane-claude"><div class="lane-h"><h2>This PC's queue</h2><p>Heavy work from every agent and from Codex, taking turns.</p></div>${claude}</section>${cx}</div>`;
+      const head = `<div class="head"><h1>Orchestration queue</h1></div>${cx ? `<div class="lane-tabs" data-key="lane-tabs">${pick('claude', 'This PC', p ? p.g.jobs.length : 0, p ? p.g.waiting.length : 0)}${pick('codex', 'Research', (st.codex.jobs || []).length, (st.codex.waiting || []).length)}</div>` : ''}`;
+      const lanes = (claude) => `<div class="lanes${cx ? ' two show-' + lane : ''}"><section class="lane claude" data-key="lane-claude"><div class="lane-h"><h2>This PC's queue</h2><p>Builds, tests and renders from every agent, taking turns.</p></div>${claude}</section>${cx}</div>`;
       if (!p) return head + lanes(card('none', '', 'The gate is starting', null, '', '<div class="empty">No queue data yet.</div>'));
       const howto = `<div class="rows mono-help">
         <div class="sub"><b>agentmon-run guide</b> · the rules, for any agent · <b>agentmon-run checkin</b> · say hello, get the news</div>
@@ -1745,7 +1788,7 @@
   // Which queue a narrow window shows; a wide one shows both side by side.
   let lane = 'claude';
   // The jobs agents gave Codex. Nothing when the data comes from an older widget.
-  // What Mote does beside Codex's queue: the newest job's work (each for 20 s at least), a hop when a job ends well,
+  // What Mote does beside the research queue: the newest job's work (each for 20 s at least), a hop when a job ends well,
   // and with nothing to do it sits, then sleeps after 10 minutes.
   const moteNow = { clip: '', since: 0 };
   function moteClip(jobs, recent) {
@@ -1762,6 +1805,7 @@
     const c = st.codex;
     if (!c) return '';
     const jobs = c.jobs || [], waiting = c.waiting || [], recent = c.recent || [], todo = c.todo || [];
+    if (app) wantPics();
     const mote = app ? `<img class="mote" src="/art/${moteClip(jobs, recent)}.webp" alt="">` : ''; // the web copy has no pictures
     const since = (t) => fmt((Date.now() - t) / 1000);
     const row = (key, tone, x, when, tags) => `<div class="row ${tone}" data-key="${esc(key)}">${av(x.project || '?', 'sm')}<div class="row-main">
@@ -1772,10 +1816,11 @@
     const resets = c.resets ? `<div class="sub">The week starts over ${esc(new Date(c.resets).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' }))}</div>` : '';
     const gauges = `<div class="gauges">${gauge('Places', 100 * jobs.length / Math.max(1, c.places), `${jobs.length} of ${c.places} in use`, jobs.length >= c.places)}
         ${c.used != null ? gauge('Week', c.used, Math.round(c.used) + '% used', c.used >= 90) + resets : ''}</div>`;
-    return `<section class="lane codex" data-key="lane-codex"><div class="lane-h">${mote}<h2>Codex's queue</h2><p>Jobs agents gave Codex. Codex windows you type in are not listed.</p></div>
-        ${card('cx-now', jobs.length ? 'busy' : '', 'Working now', jobs.length || null, '', gauges + rowsOr(jobs.map((j) => row('cj-' + j.pid, 'busy', j, since(j.started), work(j))), 'Codex has no jobs right now.'))}
+    return `<section class="lane codex" data-key="lane-codex"><div class="lane-h">${mote}<h2>Research queue</h2><p>Research and Blender jobs from every agent, done by Codex.</p></div>
+        ${card('cx-now', jobs.length ? 'busy' : '', 'Working now', jobs.length || null, '', gauges + rowsOr(jobs.map((j) => row('cj-' + j.pid, 'busy', j, since(j.started), work(j))), 'No research right now.'))}
+        ${app ? picsCard() : ''}
         ${card('cx-next', waiting.length ? 'warn' : '', 'Up next', waiting.length || null, '', rowsOr(waiting.map((w) => row('cw-' + w.pid, 'warn', w, 'waiting ' + since(w.created))), 'Nothing waiting.'))}
-        ${c.todo ? card('cx-todo', todo.length < 3 ? 'warn' : '', 'To-do list', todo.length || null, '', `<div class="hint">${todo.length < 3 ? (todo.length ? 'Nearly empty.' : 'Empty.') + ' Agents can add jobs for later.' : 'agentMon starts the next one when Codex is free.'}</div>`
+        ${c.todo ? card('cx-todo', todo.length < 3 ? 'warn' : '', 'To-do list', todo.length || null, '', `<div class="hint">${todo.length < 3 ? (todo.length ? 'Nearly empty.' : 'Empty.') + ' Agents can add jobs for later.' : 'agentMon starts the next one when a place is free.'}</div>`
           + (todo.length ? `<div class="rows">${todo.map((w) => row('ct-' + w.id, '', w, 'added ' + ago(w.created), tag('plain', w.kind === 'build' ? 'Blender' : 'research'))).join('')}</div>` : '')) : ''}
         ${card('cx-recent', '', 'Recently finished', null, '', rowsOr(recent.map((r) => row('cr-' + r.at + r.session, r.ok ? '' : 'bad', r, ago(r.at),
           tag(r.ok ? 'good' : 'bad', r.ok ? 'done' : 'failed') + tag('plain', 'took ' + fmt(r.seconds)))), 'No finished jobs yet.'))}
@@ -2265,7 +2310,38 @@
       if (a) { e.preventDefault(); post('open:' + a.href); }
     });
 
-    const about = document.createElement('dialog');
+    // One picture large; the arrows go through all of them.
+  const viewer = document.createElement('dialog');
+  viewer.className = 'viewer';
+  document.body.appendChild(viewer);
+  let seen = '';
+  const showPic = (id) => {
+    const p = pics.find((x) => x.id === id);
+    if (!p) return;
+    seen = id;
+    viewer.innerHTML = `<img src="/pic/${p.id}" alt="${esc(picName(p))}"><p><b>${esc(picName(p))}</b>${esc(new Date(p.at).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' }))}</p>
+      <div><button data-step="-1" aria-label="Newer picture">&larr;</button><button data-step="0">Close</button><button data-step="1" aria-label="Older picture">&rarr;</button></div>`;
+    if (!viewer.open) viewer.showModal();
+  };
+  const stepPic = (by) => {
+    const i = pics.findIndex((x) => x.id === seen);
+    showPic((pics[(Math.max(i, 0) + by + pics.length) % pics.length] || {}).id);
+  };
+  viewer.addEventListener('close', () => { viewer.innerHTML = ''; });
+  viewer.addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (b && b.dataset.step !== '0') stepPic(+b.dataset.step);
+    else if (b || e.target === viewer) viewer.close();
+  });
+  viewer.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') stepPic(e.key === 'ArrowLeft' ? -1 : 1);
+  });
+  document.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-pic]');
+    if (b) showPic(b.dataset.pic);
+  });
+
+  const about = document.createElement('dialog');
     about.className = 'about';
     document.body.appendChild(about);
     const openAbout = () => {

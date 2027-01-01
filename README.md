@@ -39,7 +39,8 @@ What it shows:
   every repo's PRs, and a CI check per repo that GitHub does not count against your limit when nothing changed.
 - **Queue**: the orchestration queue of the build gate (below): CPU, memory, GPU, video memory (VRAM) and slot
   gauges, what runs now, what waits and when it should start. GPU load and VRAM come from the same Windows
-  counters Task Manager uses.
+  counters Task Manager uses. **Recent pictures** shows the newest renders and drawings from research and Blender
+  jobs; click one to see it large. They stay on this PC.
 
 The agents it sees: Claude Code sessions and their sub-agents, Claude runs without a window (headless, SDK),
 background jobs, and other agent tools (Codex, Gemini CLI, Cursor Agent, OpenCode, Aider, Copilot CLI, Goose, Amp,
@@ -111,7 +112,8 @@ job runs beside it, before or after it starts: a plain compile or unit test (`ca
 `go build` / `vet` / `test`, Gradle assemble, compile and unit test tasks, `tsc`, `msbuild`, `cmake --build`, `ninja`),
 or a job whose agent added `--beside-game` because it opens no window or browser and uses no GPU or sound. Scripts, a
 project's own build tools, batches without that flag, holds and builds started outside the gate do not go beside a game.
-The shortest waiting job goes first, then those of unknown length in line order. The two
+The shortest waiting job goes first, then those of unknown length in line order. While a game test waits for its turn, one
+such job behind it may start already, as long as the test still gets its memory; it does not make the test wait longer. The two
 need 16 GB free on top of `minFreeGb`: when the test starts beside a job, and when a job starts beside it in its first 2
 minutes, while the game may still be loading. A test on its own needs no more than any job. While it
 waits, short jobs go ahead of it like they do for an exclusive run. With one slot (`"maxSlots": 1`) nothing runs beside
@@ -183,7 +185,7 @@ with **Stop** if it is hung.
 **Gate commands inside a gate job.** A script that runs inside a gate job may call `agentmon-run` again. That inner command runs at once in its parent's slot instead of waiting in line behind it, which would never end (an exclusive job waiting on itself). The gate log notes it.
 
 Exit codes: the command's own; 2 bad arguments; 3 gave up (`--wait-max`); 4 canceled from the widget.
-`%LOCALAPPDATA%\agentMon\gate.log` records when each entry starts (and how long it waited), when it finishes (exit
+`%LOCALAPPDATA%\agentMon\gate.log` records when each entry starts (how long it waited, and for what), when it finishes (exit
 code and run time), every entry that leaves the queue another way and why (released, canceled by you, or put back),
 when game mode starts and ends, and which program wrote the line.
 
