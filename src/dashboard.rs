@@ -1,8 +1,8 @@
 //! The web dashboard's push (orchestrate.hails.app): off until the user turns it on. Outbound only: the widget
 //! POSTs signed snapshots; nothing connects in. The reply to an accepted push may ask to reorder waiting queue entries
 //! (web_moves.rs), and nothing else. What leaves the PC is status only: no conversation text (last
-//! prompt, last reply, left-off notes) and no full paths (each path becomes `\<project>\...`), gate commands
-//! cut to their first words.
+//! prompt, last reply, left-off notes) except a question while it is open, and no full paths (each path becomes
+//! `\<project>\...`), gate commands cut to their first words.
 
 use crate::web_moves::Moves;
 use crate::{gate, live, queue_stats, report};
@@ -22,6 +22,7 @@ const EVERY: Duration = Duration::from_secs(10);
 const SOON: Duration = Duration::from_secs(2);
 const STATS_EVERY: Duration = Duration::from_secs(5 * 60);
 const MAX_BODY: usize = 60 * 1024;
+const MAX_QUESTIONS: usize = 24 * 1024;
 /// A longer reply is dropped unread.
 const MAX_REPLY: usize = 4 * 1024;
 
@@ -130,13 +131,123 @@ fn short_cmd(c: &str) -> String {
     script.or(plain).map_or_else(|| leaf(program).to_string(), |w| format!("{} {w}", leaf(program)))
 }
 
+/// Whether a full path with a drive letter starts at this byte, also right behind an option ("/IC:\\inc"). With a slash the
+/// letter stands alone, or "https://" would be one.
+fn drive_at(b: &[u8], i: usize) -> bool {
+    b[i].is_ascii_alphabetic()
+        && b.get(i + 1) == Some(&b':')
+        && (b.get(i + 2) == Some(&b'\\') || b.get(i + 2) == Some(&b'/') && (i == 0 || !b[i - 1].is_ascii_alphanumeric()))
+}
+
 /// A status line as it may leave the PC: up to the first full path, which can hold spaces and so has no clear end.
 pub fn scrub_text(s: &str) -> String {
     let b = s.as_bytes();
-    let drive = (0..b.len()).find(|&i| b[i].is_ascii_alphabetic() && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) && b.get(i + 1) == Some(&b':') && matches!(b.get(i + 2), Some(b'\\' | b'/')));
+    let drive = (0..b.len()).find(|&i| drive_at(b, i));
     match drive.into_iter().chain(s.find("\\\\")).min() {
         Some(i) => format!("{}...", &s[..i]),
         None => s.to_string(),
+    }
+}
+
+/// A question as it may leave the PC: whole, with each full path cut to its place in a project or its last part.
+fn scrub_paths(s: &str, map: &[(String, String)]) -> String {
+    let b = s.as_bytes();
+    let (mut out, mut from, mut i) = (String::new(), 0, 0);
+    while i < b.len() {
+        if !drive_at(b, i) && !b[i..].starts_with(b"\\\\") {
+            i += 1;
+            continue;
+        }
+        let rest = &s[i..];
+        // A known folder may hold spaces. Quotes end a path that is in them; otherwise a space does.
+        let known = map.iter().map(|(root, _)| root.trim_end_matches(['\\', '/']).len()).find(|&n| {
+            rest.get(..n).is_some_and(|r| map.iter().any(|(root, _)| norm(root) == norm(r))) && !rest[n..].starts_with(|c: char| c.is_alphanumeric() || c == '-' || c == '_')
+        });
+        let quote = s[..i].chars().next_back().filter(|c| matches!(c, '`' | '"' | '\''));
+        let start = known.unwrap_or(0);
+        let end = match quote.and_then(|c| rest.find(c)) {
+            Some(n) => n,
+            None => start + rest[start..].find(|c: char| c.is_whitespace() || matches!(c, '`' | '"' | ',' | ';' | ')' | '?' | '*')).unwrap_or(rest.len() - start),
+        };
+        out.push_str(&s[from..i]);
+        out.push_str(&scrub_path(&rest[..end], map));
+        i += end.max(1);
+        from = i;
+    }
+    out + &s[from..]
+}
+
+/// Words that look like a password, key or code are left out.
+fn hide_secrets(s: &str) -> String {
+    const STARTS: [&str; 9] = ["ghp_", "gho_", "ghs_", "github_pat_", "sk-", "xox", "AKIA", "eyJ", "-----BEGIN"];
+    const NAMES: [&str; 8] = ["password", "passphrase", "token", "secret", "key", "code", "pin", "bearer"];
+    // "Exit code: 4" and "Key: the door" are no secrets.
+    let secret = |name: &str, v: &str| {
+        let name = name.to_lowercase();
+        NAMES.iter().any(|n| name.ends_with(n)) && v.len() >= 4 && (name.contains("pass") || v.contains(|c: char| c.is_ascii_digit()) || v.len() >= 16 && v.chars().all(|c| c.is_ascii_alphanumeric()))
+    };
+    // Without a colon only a word with a digit counts: "the password works", but "password hunter2". A code of plain digits has
+    // its own rule.
+    let named = |name: &str, v: &str| !name.ends_with("code") && secret(name, v) && v.contains(|c: char| c.is_ascii_digit());
+    let codes = s.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| w.ends_with("code") || w.ends_with("codes"));
+    let (mut before, mut last) = (String::new(), String::new());
+    s.split_inclusive(char::is_whitespace)
+        .map(|part| {
+            let word = part.trim().trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-');
+            let has = |f: fn(&char) -> bool| word.chars().any(|c| f(&c));
+            let random = word.len() >= 24
+                && word.chars().all(|c| c.is_ascii_alphanumeric() || "_-+=".contains(c))
+                && has(char::is_ascii_uppercase) && has(char::is_ascii_lowercase) && has(char::is_ascii_digit);
+            let digits = codes && (6..=8).contains(&word.len()) && word.chars().all(|c| c.is_ascii_digit());
+            let value = word.split_once(['=', ':']).is_some_and(|(n, v)| secret(n, v));
+            let hide = !word.is_empty() && (secret(&before, word) || named(&last, word) || random || digits || value || STARTS.iter().any(|p| word.starts_with(p)));
+            let bare = part.trim().trim_end_matches('*');
+            // "password = x" and "password is x" still name what follows.
+            if matches!(bare, "=" | ":") {
+                before = last.clone();
+            } else if bare != "is" {
+                before = bare.strip_suffix([':', '=']).unwrap_or("").to_string();
+                last = word.to_lowercase();
+            }
+            if hide { part.replace(word, "[hidden]") } else { part.to_string() }
+        })
+        .collect()
+}
+
+/// The open questions for the site, never more than MAX_QUESTIONS bytes of the push.
+fn scrub_questions(list: &Value, map: &[(String, String)]) -> Value {
+    let clean = |v: &Value, most: usize, end: bool| {
+        let s = hide_secrets(&scrub_paths(v.as_str().unwrap_or(""), map));
+        let n = s.chars().count();
+        match n > most {
+            true if end => format!("... {}", s.chars().skip(n - most).collect::<String>()),
+            true => s.chars().take(most).collect::<String>() + " ...",
+            false => s,
+        }
+    };
+    let mut most = 6000;
+    loop {
+        let out: Vec<Value> = list.as_array().into_iter().flatten().map(|q| {
+            let mut o = json!({ "session": scrub_text(q["session"].as_str().unwrap_or("")), "id": q["id"], "asked": q["asked"] });
+            for f in ["line", "text"] {
+                if q[f].is_string() {
+                    o[f] = json!(clean(&q[f], most, f == "text"));
+                }
+            }
+            if let Some(items) = q["items"].as_array() {
+                o["items"] = items.iter().map(|i| {
+                    let options: Vec<Value> = i["options"].as_array().into_iter().flatten()
+                        .map(|x| json!({ "label": clean(&x["label"], most, false), "description": clean(&x["description"], most, false) })).collect();
+                    json!({ "header": clean(&i["header"], most, false), "question": clean(&i["question"], most, false), "multi": i["multi"], "options": options })
+                }).collect();
+            }
+            o
+        }).collect();
+        let out = Value::Array(out);
+        if out.to_string().len() <= MAX_QUESTIONS || most < 50 {
+            return out;
+        }
+        most /= 2;
     }
 }
 
@@ -174,6 +285,9 @@ pub fn scrub_slow(slow: &Value, map: &[(String, String)]) -> Value {
 pub fn scrub_live(live: &Value, map: &[(String, String)]) -> Value {
     let mut v = live.clone();
     let d = &mut v["data"];
+    if let Some(q) = d.get_mut("questions") {
+        *q = scrub_questions(q, map);
+    }
     for s in d["sessions"].as_array_mut().into_iter().flatten() {
         scrub_names(s);
         if let Some(c) = s["cwd"].as_str() {
@@ -190,7 +304,7 @@ pub fn scrub_live(live: &Value, map: &[(String, String)]) -> Value {
         scrub_names(k);
         for f in ["text", "progress_label"] {
             if let Some(s) = k[f].as_str() {
-                k[f] = json!(scrub_text(s));
+                k[f] = json!(hide_secrets(&scrub_text(s)));
             }
         }
     }
@@ -410,16 +524,18 @@ pub fn start(latest: Arc<Mutex<Latest>>) {
             let result = if matches!(state.as_str(), "off" | "enrolling" | "revoked") {
                 enroll(&mut s, &key, &point)
             } else {
-                let minute = if Instant::now() >= next_minute { live.as_ref().map(minute_line) } else { None };
-                if state == "on" && stats.is_none() && Instant::now() >= next_stats {
+                // Until this PC is approved a push only asks whether it is: nothing about the work goes along.
+                let on = state == "on";
+                let minute = if on && Instant::now() >= next_minute { live.as_ref().map(minute_line) } else { None };
+                if on && stats.is_none() && Instant::now() >= next_stats {
                     stats = Some(queue_stats::read());
                 }
                 // Always from the latest slow scan, also when that is not sent.
                 let map = slow.as_ref().map(path_map).unwrap_or_default();
                 let had_minute = minute.is_some();
                 let parts = Parts {
-                    live: live.as_ref().map(|l| scrub_live(l, &map)),
-                    slow: slow.as_ref().filter(|_| rev != sent_slow && !live_due).map(|x| scrub_slow(x, &map)),
+                    live: live.as_ref().filter(|_| on).map(|l| scrub_live(l, &map)),
+                    slow: slow.as_ref().filter(|_| on && rev != sent_slow && !live_due).map(|x| scrub_slow(x, &map)),
                     minute,
                     done: moves.done(),
                     stats: stats.as_ref().filter(|_| !live_due),
@@ -571,6 +687,8 @@ mod tests {
         let (bytes, _) = compose(1, &Parts { live: None, slow: None, minute: None, done: &[], stats: None });
         let b: Value = serde_json::from_slice(&bytes).unwrap();
         assert!(b.get("movesDone").is_none() && b.get("stats").is_none());
+        // What a PC waiting for approval sends.
+        assert!(["live", "slow", "minute"].iter().all(|k| b[*k].is_null()) && b.as_object().unwrap().len() == 6);
     }
 
     fn slow() -> Value {
@@ -602,6 +720,38 @@ mod tests {
         assert_eq!((&c["used"], &c["recent"]), (&json!(20.0), &recent));
         // The page tells an older widget by the missing key.
         assert!(scrub_live(&json!({ "t": 1, "data": {} }), &[])["data"].get("codex").is_none());
+    }
+
+    #[test]
+    fn a_question_goes_out_whole_without_paths_or_secrets() {
+        let map = vec![("F:\\My Code\\site".to_string(), "\\site".to_string())];
+        assert_eq!(scrub_paths("Delete F:\\My Code\\site\\a b.txt, then push?", &map), "Delete \\site\\a b.txt, then push?");
+        assert_eq!(scrub_paths("See `C:\\Users\\me\\my files\\x.txt` and d:/tmp/y.log?", &map), "See `\\?\\x.txt` and \\?\\y.log?");
+        assert_eq!(scrub_paths("Is https://a.b/c fine \u{2665}?", &map), "Is https://a.b/c fine \u{2665}?");
+        assert_eq!(hide_secrets("The password: hunter2 works"), "The password: [hidden] works");
+        assert_eq!(hide_secrets("Exit code: 4. Key: the door"), "Exit code: 4. Key: the door");
+        assert_eq!(hide_secrets("Use ghp_abc or Zx81kQ0pLm27TtYwQe55RrBn?"), "Use [hidden] or [hidden]?");
+        assert_eq!(hide_secrets("Enter code 482913, commit 6c1c981?"), "Enter code [hidden], commit 6c1c981?");
+        for (said, sent) in [
+            ("Is the password hunter2 right?", "Is the password [hidden] right?"),
+            ("The password is hunter2.", "The password is [hidden]."),
+            ("Set password = hunter?", "Set password = [hidden]?"),
+            ("Use token: abcdefghijklmnop?", "Use token: [hidden]?"),
+            ("Send Authorization: Bearer abc123def456?", "Send Authorization: Bearer [hidden]?"),
+            ("The password works. Is the key ready, or exit code 1073741819?", "The password works. Is the key ready, or exit code 1073741819?"),
+        ] {
+            assert_eq!(hide_secrets(said), sent);
+        }
+        assert_eq!(scrub_paths("Add /IC:\\me\\inc to cl?", &map), "Add /I\\?\\inc to cl?");
+        let line = scrub_live(&json!({ "data": { "kitten": [{ "text": "Question: is password: hunter2 right?" }] } }), &map).to_string();
+        assert!(!line.contains("hunter2"), "{line}");
+        assert_eq!(hide_secrets("Keep 482913 rows?\n\nYes"), "Keep 482913 rows?\n\nYes");
+        assert_eq!(hide_secrets("Should Codex read 482913 encoded rows?"), "Should Codex read 482913 encoded rows?");
+        assert_eq!(hide_secrets("My backup codes: 482913"), "My backup codes: [hidden]");
+        let q = json!({ "session": "Site", "id": "1", "asked": 5, "line": "push?", "text": "x ".repeat(1500), "items": [{ "header": "H", "question": "Q?", "multi": false, "options": [{ "label": "A", "description": "at C:\\a\\b" }] }] });
+        let one = scrub_live(&json!({ "data": { "questions": [q] } }), &map)["data"]["questions"][0].clone();
+        assert_eq!((&one["text"], &one["items"][0]["options"][0]["description"]), (&q["text"], &json!("at \\?\\b")));
+        assert!(scrub_questions(&json!(vec![q; 12]), &map).to_string().len() <= MAX_QUESTIONS);
     }
 
     #[test]

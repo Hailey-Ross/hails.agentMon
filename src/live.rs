@@ -271,6 +271,16 @@ fn subtree_cpu(root: u32, kids: &HashMap<u32, Vec<&Proc>>) -> u64 {
     total
 }
 
+/// Notes a process tree's CPU total in `seen` = (total, when it last went up). A child that ended takes its share
+/// out of the total, so a lower one is the new start to measure from.
+fn note_cpu(seen: &mut (u64, u64), total: u64, now: u64) {
+    if total > seen.0 + 150 {
+        *seen = (total, now / 15_000 * 15_000);
+    } else if total < seen.0 {
+        seen.0 = total;
+    }
+}
+
 pub struct Watcher {
     claude_projects: PathBuf,
     transcripts: HashMap<String, PathBuf>,
@@ -299,6 +309,7 @@ pub struct Watcher {
     jobs_read: Option<Instant>,
     /// GPU load and video memory for the queue gauges (None when the counters are not there).
     gpu: Option<crate::gpu::Gpu>,
+    questions: crate::questions::Questions,
 }
 
 /// A session's live sub-agents: `<session folder>/subagents/agent-*.meta.json` not finished, with a transcript
@@ -383,6 +394,7 @@ impl Watcher {
             jobs: Value::Array(Vec::new()),
             jobs_read: None,
             gpu: crate::gpu::Gpu::new(),
+            questions: Default::default(),
         }
     }
 
@@ -452,9 +464,7 @@ impl Watcher {
                 let tp = task["pid"].as_u64().unwrap_or(0) as u32;
                 let total = subtree_cpu(tp, &kids);
                 let e = self.cpu.entry(tp).or_insert((total, now));
-                if total > e.0 + 150 {
-                    *e = (total, now / 15_000 * 15_000);
-                }
+                note_cpu(e, total, now);
                 task["cpuAt"] = json!(e.1);
                 let exe = task["exe"].as_str().unwrap_or("").to_string();
                 let cmd = self.cmds.entry(tp).or_insert_with(|| cmdline(tp)).clone();
@@ -520,10 +530,9 @@ impl Watcher {
             };
             let Some(kind) = kind else { continue };
             let total = subtree_cpu(p.pid, &kids);
-            let e = self.cpu.entry(p.pid).or_insert((total, now));
-            if total > e.0 + 150 {
-                *e = (total, now / 15_000 * 15_000);
-            }
+            // Open is not working: no activity until its CPU goes up.
+            let e = self.cpu.entry(p.pid).or_insert((total, 0));
+            note_cpu(e, total, now);
             live_tasks.push(p.pid);
             let started = *self.starts.entry(p.pid).or_insert_with(|| started_ms(p.pid));
             agents.push(json!({ "pid": p.pid, "kind": kind, "started": started, "cpuAt": e.1 }));
@@ -578,7 +587,8 @@ impl Watcher {
                 }
             }
         }
-        let snapshot = json!({ "sessions": out, "kitten": self.kitten, "gate": gate, "agents": agents, "jobs": self.jobs,
+        let questions = self.questions.collect(&out, &self.transcripts, &self.kitten, now);
+        let snapshot = json!({ "questions": questions, "sessions": out, "kitten": self.kitten, "gate": gate, "agents": agents, "jobs": self.jobs,
             "codex": crate::codex_queue::snapshot(&crate::gate::dir(), now) });
         let text = snapshot.to_string();
         if text == self.last_sent {
@@ -592,6 +602,19 @@ impl Watcher {
 #[cfg(test)]
 mod tests {
     use super::task_label;
+
+    #[test]
+    fn work_after_a_child_ended_still_counts() {
+        use super::note_cpu;
+        let mut seen = (5_000, 0);
+        note_cpu(&mut seen, 5_100, 60_000);
+        assert_eq!(seen, (5_000, 0));
+        // A compiler with 4.9 s ended; the next one starts from there.
+        note_cpu(&mut seen, 100, 75_000);
+        assert_eq!(seen, (100, 0));
+        note_cpu(&mut seen, 400, 90_000);
+        assert_eq!(seen, (400, 90_000));
+    }
 
     #[test]
     fn the_search_helper_is_not_work() {

@@ -43,7 +43,7 @@
   function rng(seed) { let s = seed || 1; return () => { s ^= s << 13; s ^= s >>> 17; s ^= s << 5; return ((s >>> 0) % 1000003) / 1000003; }; }
   const BODIES = ['#f5b83d', '#efa21d', '#ffd24a', '#e8952a', '#ffcf6b', '#d98a14', '#f7c14f'];
   const traitCache = new Map();
-  function traits(id) {
+  function traits(id, keep = true) {
     let t = traitCache.get(id);
     if (t) return t;
     const r = rng(seedOf(id));
@@ -54,7 +54,7 @@
       jitter: 0.22 + r() * 0.3, tilt: r() * 26 - 13, build: 11 + r() * 17, buildKind: Math.floor(r() * 3), buildDelay: -r() * 20,
       fill: 7 + r() * 11, fillDelay: -r() * 30, fillKind: Math.floor(r() * 3), wave: 1.4 + r() * 2.6, waveBack: r() < 0.4, wobble: 1.6 + r() * 1.6, seed: seedOf(id), fx1: 0.6 + r() * 1.2, fx2: 1.4 + r() * 1.6, fy1: 0.7 + r() * 1.3, fy2: 1.6 + r() * 1.9, slosh1: 0.5 + r() * 0.9, slosh2: 1.1 + r() * 1.3, waveSpeed: 1.2 + r() * 2.4, buildA: 0.12 + r() * 0.25, buildB: 0.31 + r() * 0.4,
     };
-    traitCache.set(id, t);
+    if (keep) traitCache.set(id, t);
     return t;
   }
   const f2 = (n) => n.toFixed(2);
@@ -142,6 +142,7 @@
     d.codex = L.codex || null;
     d.agents = L.agents || [];
     d.jobs = L.jobs || [];
+    d.questions = L.questions || [];
     return d;
   }
   function ordinal(n) { const s = ['th', 'st', 'nd', 'rd'], v = n % 100; return n + (s[(v - 20) % 10] || s[v] || s[0]); }
@@ -197,7 +198,7 @@
       p._dirty = p.git ? p.git.changed + p.git.worktrees.reduce((a, w) => a + w.changed, 0) : 0;
     }
     projects.sort((a, b) => b._asks - a._asks || b._busy - a._busy || b._open - a._open || ms(a.lastActive) - ms(b.lastActive));
-    return { projects, sessions, running, busy: by('busy'), ready: by('ready'), asks: by('asks'), kitten, needs, gate, codex: d.codex || null, agents: d.agents || [], jobs: d.jobs || [] };
+    return { projects, sessions, running, busy: by('busy'), ready: by('ready'), asks: by('asks'), kitten, needs, gate, codex: d.codex || null, agents: d.agents || [], jobs: d.jobs || [], questions: d.questions || [] };
   }
   const kittenFor = (st, p) => st.kitten.filter((k) => k.proj === p);
   // The kitten line of one session: the line whose name shares a word with the session's name or worktree
@@ -850,7 +851,6 @@
     return l;
   }
   function drawFlights(c, m, now, time) {
-    H.flights = H.flights.filter((f) => now < f.t0 + f.dur);
     for (const f of H.flights) {
       let k = (now - f.t0) / f.dur;
       k = k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2;
@@ -1395,6 +1395,7 @@
     // Full banner: the comb replaces last frame in one copy; compact: clear, then the comb fading out.
     if (e === 0) { c.globalCompositeOperation = 'copy'; c.drawImage(H.bg, 0, 0); c.globalCompositeOperation = 'source-over'; }
     else { c.clearRect(0, 0, cv.width, cv.height); if (e < 1) { c.globalAlpha = 1 - e; c.drawImage(H.bg, 0, 0); c.globalAlpha = 1; } }
+    H.flights = H.flights.filter((f) => now < f.t0 + f.dur);
     H.away = [];
     if (e === 0) {
       const m = [map.dpr * map.s, 0, 0, map.dpr * map.s, map.dpr * map.ox, map.dpr * map.oy];
@@ -1484,14 +1485,14 @@
   function scheduleForager() {
     clearTimeout(forager);
     forager = setTimeout(() => {
-      if (!document.hidden && $('hivecv')) {
+      if (!document.hidden && !covered && !H.mini && $('hivecv')) {
         const r = rng(Date.now() >>> 0);
         const fromLeft = r() < 0.5, n = 4 + Math.floor(r() * 3), pts = [];
         for (let i = 0; i <= n; i++) {
           const f = i / n;
           pts.push([fromLeft ? -40 + f * (HW + 80) : HW + 40 - f * (HW + 80), 40 + r() * 150]);
         }
-        H.flights.push({ pts, t0: Date.now(), dur: 9000 + r() * 9000, t: traits('forager' + Math.floor(r() * 1e6)) });
+        H.flights.push({ pts, t0: Date.now(), dur: 9000 + r() * 9000, t: traits('forager' + Math.floor(r() * 1e6), false) });
         wakeHive();
       }
       scheduleForager();
@@ -1536,6 +1537,59 @@
   const card = (key, tone, title, count, link, body, extra) =>
     `<section class="card" data-key="${key}" data-tone="${tone}"${extra || ''}><div class="card-h"><span class="dot"></span><h2>${esc(title)}</h2>${count != null ? `<span class="n">${count}</span>` : ''}${link || ''}</div>${body}</section>`;
   const rowsOr = (rows, empty) => (rows.length ? `<div class="rows">${rows.join('')}</div>` : `<div class="empty">${esc(empty)}</div>`);
+
+  // What agents are asking: the card shows the first lines, a click opens all of it: the choices of an open question, or
+  // the message that ends with one.
+  const rich = (t) => esc(t).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/`([^`\n]+)`/g, '<code>$1</code>');
+  const askKey = (q) => `${q.id || q.session} ${q.asked || ''} ${q.line || ''}`;
+  const askBody = (q) => (q.items || []).map((i) => `<div class="ask"><p>${rich(i.question)}</p>${i.multi ? '<div class="sub">More than one can be picked</div>' : ''}
+    <ul>${(i.options || []).map((o) => `<li><b>${rich(o.label)}</b>${o.description ? `<span>${rich(o.description)}</span>` : ''}</li>`).join('')}</ul></div>`).join('')
+    + (q.line || q.text ? `<div class="ask">${q.line ? `<p>${rich(q.line)}</p>` : ''}${q.text ? `<div class="ask-t">${rich(q.text)}</div>` : ''}</div>` : '');
+  const askTop = (q, state) => `<div class="row-top"><b>${esc(q.session)}</b>${state}<span class="when">${q.asked ? esc(ago(new Date(q.asked).toISOString())) : ''}</span></div>`;
+  function questionCard(st) {
+    const rows = st.questions.map((q) => {
+      const s = st.running.find((x) => x.id === q.id), long = JSON.stringify([q.items, q.text]).length > 420;
+      return `<div class="row bad focusable" role="button" tabindex="0" data-key="ask-${esc(askKey(q))}" data-ask="${esc(askKey(q))}" title="Click to read all of it">
+        ${s ? av(s.project.name, 'sm') : ''}<div class="row-main">${askTop(q, tag('bad', 'asking you'))}<div class="${long ? 'ask-cut' : ''}">${askBody(q)}</div>${long ? '<div class="sub ask-more">Read all of it</div>' : ''}</div></div>`;
+    });
+    return rows.length ? `<div class="asks" data-key="asks">${card('q-asks', 'bad', 'Questions for you', rows.length, '', rowsOr(rows, ''))}</div>` : '';
+  }
+  // The pop-up stands outside the page, so a redraw leaves it alone; each one only checks whether its question is still open.
+  let askBox = null, askOpen = null, askHtml = '';
+  function syncAsk(st) {
+    if (!askOpen) return;
+    const q = st.questions.find((x) => askKey(x) === askOpen.key), s = q && st.running.find((x) => x.id === q.id);
+    if (q) askOpen.q = q;
+    const html = `${askTop(askOpen.q, q ? tag('bad', 'asking you') : tag('good', 'answered'))}<div class="ask-all" tabindex="0">${askBody(askOpen.q)}</div>
+      <div class="ask-acts">${app && s && s.pid ? `<button data-pid="${s.pid}" data-hint="${esc(s.project.name)}" data-sname="${esc(s.name || '')}">Go to its window</button>` : ''}<button autofocus>Close</button></div>`;
+    if (html === askHtml) return;
+    const old = askBox.querySelector('.ask-all'), top = old ? old.scrollTop : 0, on = document.activeElement;
+    const back = !askBox.contains(on) ? '' : on === old ? '.ask-all' : on.dataset.pid ? '[data-pid]' : '[autofocus]';
+    askBox.innerHTML = askHtml = html;
+    askBox.querySelector('.ask-all').scrollTop = top;
+    const el = back && (askBox.querySelector(back) || askBox.querySelector('[autofocus]'));
+    if (el) el.focus({ preventScroll: true });
+  }
+  function openAsk(key) {
+    if (!askBox) {
+      askBox = document.createElement('dialog');
+      askBox.className = 'asking';
+      document.body.appendChild(askBox);
+      askBox.addEventListener('close', () => { askOpen = null; askBox.innerHTML = askHtml = ''; });
+      askBox.addEventListener('click', (e) => {
+        const b = e.target.closest('button');
+        if (b && b.dataset.pid) post('focus:' + b.dataset.pid + '|' + b.dataset.hint + '|' + b.dataset.sname);
+        // The dialog's own edge counts as the dialog too.
+        const r = askBox.getBoundingClientRect(), out = e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+        if (b || out) askBox.close();
+      });
+    }
+    const st = derive(merged()), q = st.questions.find((x) => askKey(x) === key);
+    if (!q) return;
+    askOpen = { key, q };
+    syncAsk(st);
+    askBox.showModal();
+  }
 
   // ---------- Day chart history (asked from the app one day at a time) ----------
   let hist = null, histAt = 0, histAsked = '', histAskedAt = 0;
@@ -1761,7 +1815,7 @@
       const p = gateParts(st);
       const cx = codexQueue(st);
       const pick = (id, name, on, wait) => `<button class="lane-tab ${id}" data-lane="${id}" aria-pressed="${lane === id}"><b>${name}</b><span>${on} working · ${wait} waiting</span></button>`;
-      const head = `<div class="head"><h1>Orchestration queue</h1></div>${cx ? `<div class="lane-tabs" data-key="lane-tabs">${pick('claude', 'This PC', p ? p.g.jobs.length : 0, p ? p.g.waiting.length : 0)}${pick('codex', 'Research', (st.codex.jobs || []).length, (st.codex.waiting || []).length)}</div>` : ''}`;
+      const head = `<div class="head"><h1>Orchestration queue</h1></div>${questionCard(st)}${cx ? `<div class="lane-tabs" data-key="lane-tabs">${pick('claude', 'This PC', p ? p.g.jobs.length : 0, p ? p.g.waiting.length : 0)}${pick('codex', 'Research', (st.codex.jobs || []).length, (st.codex.waiting || []).length)}</div>` : ''}`;
       const lanes = (claude) => `<div class="lanes${cx ? ' two show-' + lane : ''}"><section class="lane claude" data-key="lane-claude"><div class="lane-h"><h2>This PC's queue</h2><p>Builds, tests and renders from every agent, taking turns.</p></div>${claude}</section>${cx}</div>`;
       if (!p) return head + lanes(card('none', '', 'The gate is starting', null, '', '<div class="empty">No queue data yet.</div>'));
       const howto = `<div class="rows mono-help">
@@ -2069,6 +2123,7 @@
     if (!d) return;
     const { v, arg } = route();
     const st = derive(d);
+    syncAsk(st);
     recordTimes(st);
     annotate(st);
     noteTransitions(st);
@@ -2152,6 +2207,8 @@
     const pick = e.target.closest('.pick');
     if (pick) { ripple(pick, e); location.hash = '#projects/' + encodeURIComponent(pick.dataset.name); return; }
     if (e.target.closest('a')) return;
+    const ask = e.target.closest('[data-ask]');
+    if (ask) { openAsk(ask.dataset.ask); return; }
     const f = e.target.closest('[data-pid]');
     if (f && f.dataset.pid && app) {
       ripple(f, e);
@@ -2159,6 +2216,9 @@
       setTimeout(() => f.classList.remove('pressed'), 380);
       post('focus:' + f.dataset.pid + '|' + (f.dataset.hint || '') + '|' + (f.dataset.sname || ''));
     }
+  });
+  view.addEventListener('keydown', (e) => {
+    if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('[data-ask]')) { e.preventDefault(); openAsk(e.target.dataset.ask); }
   });
   addEventListener('hashchange', () => render(true));
 
@@ -2210,7 +2270,7 @@
     const b = $('c-mail');
     // Only mail an open Claude session can still read: a Codex conversation that ended never opens its own.
     const open = new Set(m.peers.filter((p) => p.online && p.client === 'claude').map((p) => p.handle));
-    const n = m.pending.filter((x) => open.has(x.to)).length;
+    const n = m.pending.filter((x) => open.has(x.to) && x.from !== 'codex-todo').length;
     if (b) { b.hidden = !n; b.textContent = n; }
     if (route().v === 'mail') render(true);
   };

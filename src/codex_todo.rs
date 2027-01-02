@@ -10,6 +10,14 @@ use std::path::{Path, PathBuf};
 const TRIES: u64 = 2;
 /// How long the list rests with Codex at its limit, or one job whose project used up its share.
 const REST_MS: u64 = 30 * 60_000;
+/// Fewer waiting research jobs than this, and working agents are asked for their next questions.
+const LOW: usize = 12;
+/// An agent with this many of its own waiting is not asked.
+const ENOUGH: usize = 2;
+/// How often one agent is asked at most.
+const REMIND_MS: u64 = 15 * 60_000;
+/// The same for a project that should use Codex only a little.
+const RARE_MS: u64 = 4 * 60 * 60_000;
 
 fn folder(dir: &Path) -> PathBuf {
     dir.join("codex-todo")
@@ -147,6 +155,11 @@ fn recover(dir: &Path, ended: impl Fn(u32) -> bool, given_up: impl Fn(&Value)) {
     }
 }
 
+/// Codex is at its limit, so the list waits.
+fn resting(dir: &Path, now: u64) -> bool {
+    std::fs::read_to_string(hold(dir)).ok().and_then(|t| t.trim().parse::<u64>().ok()).is_some_and(|t| now < t)
+}
+
 /// Whether the widget should start the next job now.
 pub fn due(dir: &Path, now: u64) -> bool {
     recover(dir, gate::ended, |job| {
@@ -154,8 +167,32 @@ pub fn due(dir: &Path, now: u64) -> bool {
             let _ = std::fs::write(out, "FAILED: this Codex job stopped twice before it finished. Look at the brief before you ask again.");
         }
     });
-    let resting = std::fs::read_to_string(hold(dir)).ok().and_then(|t| t.trim().parse::<u64>().ok()).is_some_and(|t| now < t);
-    !resting && list(dir).iter().any(|j| free(j, now)) && codex_queue::has_room(dir)
+    !resting(dir, now) && list(dir).iter().any(|j| free(j, now)) && codex_queue::has_room(dir)
+}
+
+/// What to tell an agent that just got a prompt, when the list runs low. `who` is its mailbox handle, `often` whether its
+/// project is one of those that use Codex most.
+#[allow(dead_code)] // used by agentmon-mcp
+pub fn reminder(dir: &Path, who: &str, often: bool, now: u64) -> Option<String> {
+    let jobs: Vec<Value> = list(dir).into_iter().filter(|j| !j["blender"].is_string()).collect();
+    let mine = jobs.iter().filter(|j| j["who"] == who).count();
+    if jobs.len() >= LOW || mine >= ENOUGH || resting(dir, now) {
+        return None;
+    }
+    let file = dir.join("codex-reminded.json");
+    let mut asked = read(&file).filter(Value::is_object).unwrap_or_else(|| json!({}));
+    let every = if often { REMIND_MS } else { RARE_MS };
+    if asked[who].as_u64().is_some_and(|t| now < t.saturating_add(every)) {
+        return None;
+    }
+    asked[who] = json!(now);
+    if let Some(all) = asked.as_object_mut() {
+        all.retain(|_, t| t.as_u64().is_some_and(|t| now < t.saturating_add(RARE_MS)));
+    }
+    gate::save_whole(&file, asked.to_string());
+    Some(format!("agentMon reminder, turned on by the user: Codex's research list is low ({} waiting, {mine} of them yours). If this project has open questions \
+that need real reading, put the next one to three on it with `agentmon-mcp research --later` (skill codex-research: research only, lean, no secrets), beside \
+your current task. If there is no real question, add nothing. No need to report on this reminder.", jobs.len()))
 }
 
 /// What the page shows: never the brief or the paths.
@@ -194,6 +231,30 @@ mod tests {
         assert!(claim(&dir).is_none());
         first.done();
         assert_eq!(std::fs::read_dir(folder(&dir)).unwrap().count(), 1, "b still runs");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_agent_is_reminded_only_while_the_list_is_low_and_not_too_often() {
+        let dir = place("remind");
+        let now = 100 * REMIND_MS;
+        assert!(reminder(&dir, "claude-a", true, now).unwrap().contains("0 waiting, 0 of them yours"));
+        assert!(reminder(&dir, "claude-a", true, now + REMIND_MS - 1).is_none(), "just asked");
+        assert!(reminder(&dir, "claude-b", false, now).is_some(), "another agent");
+        assert!(reminder(&dir, "claude-a", true, now + REMIND_MS).is_some());
+        assert!(reminder(&dir, "claude-b", false, now + RARE_MS - 1).is_none(), "uses Codex only a little");
+        assert!(reminder(&dir, "claude-b", false, now + RARE_MS).is_some());
+        std::fs::write(hold(&dir), (now + 10).to_string()).unwrap();
+        assert!(reminder(&dir, "claude-c", true, now).is_none(), "Codex is at its limit");
+        assert!(reminder(&dir, "claude-c", true, now + 10).is_some());
+        for i in 0..ENOUGH {
+            std::fs::write(folder(&dir).join(format!("m{i}.json")), json!({ "id": format!("m{i}"), "who": "claude-d" }).to_string()).unwrap();
+        }
+        assert!(reminder(&dir, "claude-d", true, now + 10).is_none(), "has its own waiting");
+        for i in 0..LOW {
+            put(&dir, &format!("j{i}"), i as u64);
+        }
+        assert!(reminder(&dir, "claude-e", true, now + 10).is_none(), "enough on the list");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

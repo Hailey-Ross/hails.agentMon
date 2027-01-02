@@ -53,6 +53,10 @@ mod gate;
 mod gpu;
 #[path = "../live.rs"]
 mod live;
+#[path = "../questions.rs"]
+mod questions;
+#[path = "../transcript.rs"]
+mod transcript;
 
 use std::collections::{HashMap, HashSet};
 use std::process::{Command, ExitCode};
@@ -573,9 +577,10 @@ fn run_watched(c: &mut Command, ticket: Option<&Ticket>) -> std::io::Result<std:
     }
 }
 
-fn exit_of(s: std::io::Result<std::process::ExitStatus>, what: &str) -> u8 {
+/// The command's own code, whole: a crash is a negative number (0xC0000005), which must not turn into 0.
+fn exit_of(s: std::io::Result<std::process::ExitStatus>, what: &str) -> i32 {
     match s {
-        Ok(s) => s.code().map(|c| c.clamp(0, 255) as u8).unwrap_or(1),
+        Ok(s) => s.code().unwrap_or(1),
         Err(e) => {
             eprintln!("agentmon-run: could not start {what}: {e}");
             127
@@ -870,7 +875,7 @@ fn main() -> ExitCode {
     // While it runs, a gone ticket means the user stopped it from the widget (which ended the command's processes).
     let stopped = || ticket.as_ref().is_some_and(|t| !still_mine(t));
     let code = if mode == "batch" {
-        let mut first_fail = 0u8;
+        let mut first_fail = 0;
         for (n, c) in cmd.iter().enumerate() {
             // Asking uses the cancel up.
             if stopped() {
@@ -915,7 +920,8 @@ fn main() -> ExitCode {
             gate::count("gate.jobs.failed", 1);
         }
     }
-    ExitCode::from(code)
+    // ExitCode holds 0 to 255 only.
+    std::process::exit(code)
 }
 
 #[cfg(test)]
@@ -928,6 +934,12 @@ mod tests {
         assert_eq!(parse_duration("45s"), Some(45_000));
         assert_eq!(parse_duration("1h30m"), Some(90 * 60_000));
         assert_eq!(parse_duration("2x"), None);
+    }
+
+    #[test]
+    fn a_crash_is_never_a_success() {
+        let code = |c: &str| exit_of(Command::new("cmd").args(["/C", "exit", c]).status(), "cmd");
+        assert_eq!([code("0"), code("7"), code("300"), code("-1073741819")], [0, 7, 300, 0xC000_0005u32 as i32]);
     }
 
     #[test]

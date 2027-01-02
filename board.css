@@ -105,7 +105,7 @@ svg.ic { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-wid
 .hero { position: relative; height: var(--hero-h); border-radius: 28px; overflow: hidden; isolation: isolate; box-shadow: var(--shadow); border: 1px solid var(--line);
   background: radial-gradient(90% 140% at 100% 0%, var(--hero-b), transparent 70%), linear-gradient(120deg, var(--hero-a), color-mix(in oklab, var(--hero-a) 60%, var(--hero-b))); }
 .hivecv { position: absolute; inset: 0 0 auto 0; width: 100%; height: var(--hero-h); display: block; }
-.mini-bee .wing { fill: rgba(255, 255, 255, 0.78); stroke: rgba(60, 40, 0, 0.35); stroke-width: 0.8; transform-box: fill-box; transform-origin: bottom center; animation: flap ease-in-out infinite alternate; }
+.mini-bee .wing { fill: rgba(255, 255, 255, 0.78); stroke: rgba(60, 40, 0, 0.35); stroke-width: 0.8; transform-box: fill-box; transform-origin: bottom center; }
 @keyframes flap { from { transform: scaleY(1); } to { transform: scaleY(0.35); } }
 .said.sub .who { color: var(--busy); }
 
@@ -233,9 +233,29 @@ a.row:hover { background: var(--surface-3); transform: translateX(2px); }
 
 /* Tiny bee for "working" in rows */
 .mini-bee { width: 24px; height: 19px; display: inline-block; vertical-align: middle; overflow: visible; }
-/* Row bees rest their wings (no constant redraws); they flap while you hover the row or it just changed. */
-.mini-bee .wing { animation-play-state: paused; }
-.row:hover .mini-bee .wing, .row.just .mini-bee .wing { animation-play-state: running; }
+/* Row bees rest their wings and flutter shortly when the row is hovered or just changed: wings that flap all the time
+   redraw the page at the screen's full rate. */
+.row:hover .mini-bee .wing, .row.just .mini-bee .wing { animation: flap 0.09s ease-in-out 24 alternate; }
+
+/* Open questions on the Queue page */
+.asks { margin-top: 18px; }
+.ask { margin-top: 8px; font-size: 14px; overflow-wrap: anywhere; }
+.ask p { margin: 0; font-weight: 650; color: var(--fg); }
+.ask ul { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 6px; }
+.ask li { padding: 8px 12px; border: 1px solid var(--line-hi); border-radius: 12px; }
+.ask li b { display: block; }
+.ask li span { font-size: 13px; color: var(--fg-2); }
+.ask-t { margin-top: 6px; white-space: pre-wrap; color: var(--fg-2); }
+.ask-cut { max-height: 132px; overflow: hidden; mask-image: linear-gradient(#000 60%, transparent); }
+.ask-more { margin-top: 4px; text-decoration: underline; }
+.asking { width: min(680px, calc(100vw - 24px)); max-height: calc(100dvh - 24px); margin: auto; padding: 18px; border: 1px solid var(--line-hi); border-radius: 22px; background: var(--surface); color: var(--fg); }
+.asking[open] { display: flex; flex-direction: column; }
+.asking::backdrop { background: rgba(0, 0, 0, 0.6); }
+.ask-all { min-height: 0; overflow-y: auto; overscroll-behavior: contain; outline: none; }
+.ask-acts { display: flex; gap: 10px; margin-top: 14px; }
+.ask-acts button { flex: 1; padding: 9px 0; border: 1px solid var(--line-hi); border-radius: 12px; }
+.ask-acts button:hover { background: var(--surface-2); }
+.ask code { font: 0.9em var(--font-mono); background: var(--surface-3); border-radius: 5px; padding: 1px 4px; }
 
 /* Time against the usual: a bar per turn / task, colored by the verdict */
 .eta { display: flex; align-items: center; gap: 8px; margin-top: 6px; }

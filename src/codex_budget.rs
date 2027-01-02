@@ -48,6 +48,18 @@ fn read(name: &str) -> Value {
     std::fs::read(file(name)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null)
 }
 
+/// Whether the agent in this folder is asked often for its next questions: `"often": ["<project folder>"]`, or every project
+/// when the setting is missing.
+#[allow(dead_code)] // used by agentmon-mcp
+pub fn often(cwd: &str) -> bool {
+    is_often(&read("codex-budget.json"), cwd)
+}
+
+fn is_often(v: &Value, cwd: &str) -> bool {
+    let Some(list) = v["often"].as_array() else { return true };
+    list.iter().filter_map(Value::as_str).any(|p| cwd.split(['\\', '/']).any(|part| part.eq_ignore_ascii_case(p)))
+}
+
 /// The folder the user set for Codex's Blender work.
 pub fn blender_root() -> Option<String> {
     read("codex-budget.json")["blender"].as_str().map(str::to_string)
@@ -259,6 +271,14 @@ mod tests {
 
     fn on(names: &[&str]) -> Vec<String> {
         names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn only_the_named_projects_are_asked_often() {
+        let v = json!({ "often": ["Big"] });
+        assert!(is_often(&v, "K:\\Code\\big") && is_often(&v, "K:\\Code\\Big\\sub"));
+        assert!(!is_often(&v, "K:\\Code\\bigger"));
+        assert!(is_often(&json!({}), "K:\\Code\\bigger"), "no setting: every project");
     }
 
     #[test]

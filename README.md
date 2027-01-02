@@ -46,7 +46,9 @@ The agents it sees: Claude Code sessions and their sub-agents, Claude runs witho
 background jobs, and other agent tools (Codex, Gemini CLI, Cursor Agent, OpenCode, Aider, Copilot CLI, Goose, Amp,
 Qwen Code, Crush, Cline).
 
-It only reads (plus the build gate below), and nothing is sent anywhere:
+It only reads (plus the build gate below), and nothing is sent anywhere unless you turn on the web dashboard in the
+right-click menu. That one sends sessions, the queue and open questions to a private site, with paths shortened and
+passwords and keys left out as far as they can be recognized. What it reads:
 
 - Claude Code's files in `%USERPROFILE%\.claude` (open sessions, sub-agents, jobs, titles, last prompt and reply).
 - The processes on the machine (to see the work under each session and other agent tools).

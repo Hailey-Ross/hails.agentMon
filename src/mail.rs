@@ -245,14 +245,25 @@ fn messages() -> Vec<(PathBuf, Value)> {
     v
 }
 
-/// Deletes expired messages (their bodies stay in the audit log).
-pub fn purge() {
+/// Deletes expired messages (their bodies stay in the audit log) and the records of agents gone for a day, except
+/// the newest of each project folder: mail to a project finds its folder there.
+pub fn purge(alive: impl Fn(u32, u64) -> bool) {
     let t = now();
     for (p, m) in messages() {
         if m["expires"].as_u64().unwrap_or(0) < t {
             if fs::remove_file(&p).is_ok() {
                 audit("expired", json!({ "id": m["id"], "from": m["from"], "to": m["to"], "acked": m["acked"].is_u64() }));
             }
+        }
+    }
+    let last = |v: &Value| v["last"].as_u64().unwrap_or(0);
+    let mut all: Vec<(PathBuf, Value)> = records(peers_dir()).filter_map(|p| read(&p).map(|v| (p, v))).collect();
+    all.sort_by_key(|(_, v)| std::cmp::Reverse(last(v)));
+    let mut folders = std::collections::HashSet::new();
+    for (p, v) in all {
+        let newest = folders.insert((v["project"].as_str().unwrap_or("").to_lowercase(), norm(v["cwd"].as_str().unwrap_or(""))));
+        if !newest && last(&v) + EXPIRES_MS < t && !alive(v["anchor"].as_u64().unwrap_or(0) as u32, v["anchorStarted"].as_u64().unwrap_or(0)) {
+            let _ = fs::remove_file(p);
         }
     }
 }
@@ -374,6 +385,22 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         std::env::set_var("AGENTMON_MAIL_DIR", &d);
         g
+    }
+
+    #[test]
+    fn old_agents_go_but_a_project_keeps_its_folder() {
+        let _g = sandbox();
+        let put = |h: &str, cwd: &str, anchor: u32, last: u64| {
+            write_whole(&peers_dir().join(format!("{h}.json")), &json!({ "handle": h, "client": "codex", "project": "p", "cwd": cwd, "anchor": anchor, "anchorStarted": 7, "last": last })).unwrap();
+        };
+        put("new", "C\\p", 1, now());
+        put("old", "c/p", 2, 1);
+        put("open", "C\\p", 3, 1);
+        put("only", "D\\p", 4, 2);
+        put("older", "D\\p", 5, 1);
+        purge(|pid, _| pid == 3);
+        assert_eq!(["new", "old", "open", "only", "older"].map(peer_exists), [true, false, true, true, false]);
+        let _ = fs::remove_dir_all(dir());
     }
 
     #[test]

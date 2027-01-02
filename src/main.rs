@@ -23,6 +23,7 @@ mod live;
 #[allow(dead_code)] // shared with the bridge, which uses the rest
 mod mail;
 mod pictures;
+mod questions;
 mod queue_stats;
 mod report;
 mod scan;
@@ -426,10 +427,12 @@ fn main() {
     let ipc_proxy = proxy.clone();
     let webview = WebViewBuilder::new_with_web_context(&mut web_context)
         // A lean WebView2: one renderer, no background networking, sync, updates, extensions or translate.
+        // The small heap needs small semi-spaces: once those grow past the room left in the old space, V8 starts a full
+        // collection on every frame and never stops (74% of a core).
         .with_additional_browser_args(
             "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,AutofillServerCommunication \
              --disable-background-networking --disable-component-update --disable-sync --disable-default-apps --disable-extensions \
-             --no-first-run --renderer-process-limit=1 --disk-cache-size=1048576 --js-flags=--max-old-space-size=64",
+             --no-first-run --renderer-process-limit=1 --disk-cache-size=1048576 --js-flags=--max-old-space-size=64,--max-semi-space-size=8",
         )
         .with_browser_accelerator_keys(false)
         .with_default_context_menus(false)

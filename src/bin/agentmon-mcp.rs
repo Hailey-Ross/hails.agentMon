@@ -30,6 +30,10 @@ mod gpu;
 mod live;
 #[path = "../mail.rs"]
 mod mail;
+#[path = "../questions.rs"]
+mod questions;
+#[path = "../transcript.rs"]
+mod transcript;
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -58,6 +62,11 @@ fn anchor() -> Option<(String, u32, u64)> {
     None
 }
 
+/// A session's address in the mailbox.
+fn handle_of(sid: &str) -> String {
+    format!("claude-{}", sid.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect::<String>())
+}
+
 fn session_me(s: &Value, client: String, pid: u32, started: u64) -> mail::Me {
     let sid = s["sessionId"].as_str().unwrap_or("");
     let cwd = s["cwd"].as_str().unwrap_or("").to_string();
@@ -65,7 +74,7 @@ fn session_me(s: &Value, client: String, pid: u32, started: u64) -> mail::Me {
     if name.is_empty() {
         name = format!("Claude ({})", leaf(&cwd));
     }
-    let handle = format!("claude-{}", &sid.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect::<String>());
+    let handle = handle_of(sid);
     mail::Me { handle, client, name, project: leaf(&cwd), cwd, anchor: pid, anchor_started: started }
 }
 
@@ -185,7 +194,7 @@ fn tools() -> Value {
 }
 
 fn call(name: &str, args: &Value) -> Result<Value, String> {
-    mail::purge();
+    mail::purge(alive);
     match name {
         "register" => {
             let mut me = identify(args["label"].as_str(), args["workspace"].as_str())?;
@@ -882,6 +891,25 @@ fn todo_next() -> i32 {
     code
 }
 
+/// What the prompt hook answers, from what the hook gets on stdin. Nothing for a sub-agent.
+fn remind(dir: &std::path::Path, input: &str, now: u64) -> Option<String> {
+    let v: Value = serde_json::from_str(input.trim_start_matches('\u{feff}')).ok()?;
+    let id = v["session_id"].as_str().filter(|id| !id.is_empty() && v["agent_id"].is_null())?;
+    let text = codex_todo::reminder(dir, &handle_of(id), codex_budget::often(v["cwd"].as_str().unwrap_or("")), now)?;
+    Some(json!({ "hookSpecificOutput": { "hookEventName": "UserPromptSubmit", "additionalContext": text } }).to_string())
+}
+
+/// `agentmon-mcp todo-remind`, a UserPromptSubmit hook: asks a working agent for its next questions while the to-do list is
+/// low. Always exit 0, and silent otherwise: it must never get in the way of a prompt.
+fn todo_remind() -> i32 {
+    let mut input = String::new();
+    let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
+    if let Some(s) = remind(&gate::dir(), &input, gate::now_ms()).filter(|_| codex_limit(gate::now_ms()).is_none()) {
+        println!("{s}");
+    }
+    0
+}
+
 /// `agentmon-mcp todo [drop ID]`.
 fn todo(args: &[String]) -> i32 {
     let dir = gate::dir();
@@ -1040,6 +1068,9 @@ fn main() {
     if args.first().is_some_and(|a| a == "todo") {
         std::process::exit(todo(&args[1..]));
     }
+    if args.first().is_some_and(|a| a == "todo-remind") {
+        std::process::exit(todo_remind());
+    }
     if args.first().is_some_and(|a| a == "limit") {
         std::process::exit(limit(&args[1..]));
     }
@@ -1167,6 +1198,20 @@ mod tests {
         assert_eq!(run(&["1", "cmd.exe", "/c", "exit 7"]), 7);
         assert_eq!(run(&["0", "cmd.exe", "/c", "ping -n 30 127.0.0.1 >nul"]), 124);
         assert_eq!(run(&["x", "cmd.exe"]), 2);
+    }
+
+    #[test]
+    fn the_hook_reminds_a_session_and_stays_silent_otherwise() {
+        let dir = std::env::temp_dir().join(format!("agentmon-remind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ask = |s: &str| remind(&dir, s, 1_000_000_000);
+        assert!(ask("").is_none() && ask("[]").is_none() && ask(r#"{"session_id":""}"#).is_none());
+        assert!(ask(r#"{"session_id":"12345678-9","agent_id":"x"}"#).is_none());
+        let v: Value = serde_json::from_str(&ask(r#"{"session_id":"12345678-9","prompt":"hi"}"#).unwrap()).unwrap();
+        assert_eq!(v["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit");
+        assert!(v["hookSpecificOutput"]["additionalContext"].as_str().is_some_and(|t| t.contains("research list is low")));
+        assert!(ask(r#"{"session_id":"12345678-9"}"#).is_none(), "asked just now");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

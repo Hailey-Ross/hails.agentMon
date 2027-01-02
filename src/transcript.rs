@@ -33,7 +33,7 @@ fn clip(s: &str) -> String {
 
 /// What the user typed, without the blocks Claude Code puts before it (`<system-reminder>` and the like: every such tag
 /// has a dash). Text that starts with other markup stays.
-fn typed(s: &str) -> &str {
+pub fn typed(s: &str) -> &str {
     let mut s = s.trim();
     while let Some(rest) = s.strip_prefix('<').filter(|r| r.starts_with(|c: char| c.is_ascii_alphabetic())) {
         let tag = &rest[..rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '-').unwrap_or(rest.len())];
